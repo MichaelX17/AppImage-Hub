@@ -1,6 +1,27 @@
 //! AppImage Hub self-update transfer.
 use super::*;
 
+pub(crate) fn normalize_sha256_digest(digest: &str) -> String {
+    let trimmed = digest.trim();
+    let without_prefix = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256:") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    without_prefix.trim().to_ascii_lowercase()
+}
+
+pub(crate) fn verify_downloaded_sha256(actual: &str, expected: &str) -> anyhow::Result<()> {
+    let actual_norm = normalize_sha256_digest(actual);
+    let expected_norm = normalize_sha256_digest(expected);
+    if actual_norm != expected_norm {
+        anyhow::bail!(
+            "SHA-256 mismatch for downloaded update: expected {expected_norm}, got {actual_norm}"
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_self_update(
     http: reqwest::Client,
@@ -30,19 +51,15 @@ pub(super) async fn run_self_update(
                 let temp_copy = temp.clone();
                 let expected_copy = expected.clone();
                 let verify_res = tokio::task::spawn_blocking(move || {
-                    let actual = crate::config::sha256_file(&temp_copy)
-                        .ok_or_else(|| anyhow::anyhow!("failed to hash downloaded temporary file"))?;
+                    let actual = crate::config::sha256_file(&temp_copy).ok_or_else(|| {
+                        anyhow::anyhow!("failed to hash downloaded temporary file")
+                    })?;
                     eprintln!(
                         "[SelfUpdate] Downloaded binary hash: {}, expected hash: {}",
-                        actual.to_ascii_lowercase(),
-                        expected_copy.to_ascii_lowercase()
+                        normalize_sha256_digest(&actual),
+                        normalize_sha256_digest(&expected_copy)
                     );
-                    if !actual.eq_ignore_ascii_case(&expected_copy) {
-                        anyhow::bail!(
-                            "SHA-256 mismatch for downloaded update: expected {expected_copy}, got {actual}"
-                        );
-                    }
-                    Ok(())
+                    verify_downloaded_sha256(&actual, &expected_copy)
                 })
                 .await;
 
@@ -108,5 +125,19 @@ pub(super) async fn run_self_update(
                 })
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_downloaded_sha256_accepts_prefixed_and_bare_digests() {
+        let hex = "b01bbaa43898161280ffa6178394b2f6663d14e3b0e55c74535b59057b45f392";
+        assert!(verify_downloaded_sha256(hex, &format!("sha256:{hex}")).is_ok());
+        assert!(verify_downloaded_sha256(hex, &format!("SHA256:{}", hex.to_uppercase())).is_ok());
+        assert!(verify_downloaded_sha256(hex, hex).is_ok());
+        assert!(verify_downloaded_sha256(hex, "sha256:deadbeef").is_err());
     }
 }
