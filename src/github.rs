@@ -95,11 +95,76 @@ pub fn is_valid_appimage_asset(name: &str) -> bool {
     true
 }
 
-/// Scores an AppImage asset filename based on how well it matches the target system architecture
-/// and penalizes unwanted artifacts (e.g. debug builds, source tarballs).
+/// Determines if a `.zip` release asset is a plausible Linux archive that might
+/// wrap an `.AppImage` (e.g. `melonDS-1.0-appimage-x86_64.zip`).
+///
+/// Obvious non-Linux platform zips (Windows, macOS, Android, source bundles) are
+/// filtered out before probing the remote ZIP Central Directory.
+pub fn is_candidate_zip_asset(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if !lower.ends_with(".zip") {
+        return false;
+    }
+
+    let excluded_tokens = [
+        "windows",
+        "win32",
+        "win64",
+        "win-x64",
+        "win_x64",
+        "win-arm",
+        "win_arm",
+        "msvc",
+        "mingw",
+        "macos",
+        "darwin",
+        "osx",
+        "apple",
+        "universal-mac",
+        "android",
+        "ios",
+        "freebsd",
+        "netbsd",
+        "openbsd",
+        "source",
+        "sources",
+        "src",
+        "flatpak",
+        "snap",
+    ];
+    for token in &excluded_tokens {
+        if lower.contains(token) {
+            return false;
+        }
+    }
+
+    // Also exclude standalone "-win." / "_win." / "-win-" / "_win_" markers.
+    for marker in ["-win.", "_win.", "-win-", "_win_"] {
+        if lower.contains(marker) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Scores an AppImage (or candidate `.zip`) asset filename based on how well it matches
+/// the target system architecture and penalizes unwanted artifacts.
 pub fn score_asset(name: &str, target_arch: &str) -> i32 {
     let lower = name.to_lowercase();
     let mut score = 100;
+
+    // Prefer direct `.AppImage` binaries over `.zip` wrappers when both exist,
+    // while favoring `.zip` archives that explicitly mention `appimage` or `linux`.
+    if lower.ends_with(".zip") {
+        if lower.contains("appimage") {
+            score -= 5;
+        } else if lower.contains("linux") {
+            score -= 15;
+        } else {
+            score -= 25;
+        }
+    }
 
     // Check architecture matching
     match target_arch {
@@ -151,6 +216,50 @@ pub fn score_asset(name: &str, target_arch: &str) -> i32 {
     score
 }
 
+fn build_zip_probe_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent("appimage-manager")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .ok()
+}
+
+/// Probes up to 8 candidate `.zip` release assets concurrently via HTTP Range
+/// requests and returns only those whose ZIP Central Directory contains a valid
+/// `.AppImage` entry.
+async fn filter_verified_zip_assets(
+    candidates: Vec<&octocrab::models::repos::Asset>,
+) -> Vec<&octocrab::models::repos::Asset> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let Some(http) = build_zip_probe_client() else {
+        return Vec::new();
+    };
+    let futures = candidates.into_iter().take(8).map(|asset| {
+        let http = http.clone();
+        async move {
+            if asset.browser_download_url.scheme() != "https" {
+                return None;
+            }
+            let url = asset.browser_download_url.to_string();
+            let size = asset.size.max(0) as u64;
+            if crate::zip_appimage::remote_zip_contains_appimage(&http, &url, size).await {
+                Some(asset)
+            } else {
+                None
+            }
+        }
+    });
+    futures_util::future::join_all(futures)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 pub async fn fetch_available_appimages(
     client: &Octocrab,
     repo: &str,
@@ -164,13 +273,30 @@ pub async fn fetch_available_appimages(
         .with_context(|| format!("failed to fetch latest release for {owner}/{name}"))?;
 
     let arch = std::env::consts::ARCH;
-    let mut assets: Vec<GithubAssetInfo> = release
+    let direct_assets: Vec<_> = release
         .assets
-        .into_iter()
+        .iter()
         .filter(|a| is_valid_appimage_asset(&a.name))
+        .collect();
+
+    let mut zip_candidates: Vec<_> = release
+        .assets
+        .iter()
+        .filter(|a| {
+            is_candidate_zip_asset(&a.name)
+                && (direct_assets.is_empty() || a.name.to_lowercase().contains("appimage"))
+        })
+        .collect();
+    zip_candidates.sort_by_key(|a| std::cmp::Reverse(score_asset(&a.name, arch)));
+
+    let verified_zips = filter_verified_zip_assets(zip_candidates).await;
+
+    let mut assets: Vec<GithubAssetInfo> = direct_assets
+        .into_iter()
+        .chain(verified_zips)
         .map(|a| GithubAssetInfo {
-            name: a.name,
-            size: a.size as u64,
+            name: a.name.clone(),
+            size: a.size.max(0) as u64,
             download_url: a.browser_download_url.to_string(),
         })
         .collect();
@@ -241,51 +367,91 @@ pub async fn fetch_latest_release_with_selector(
 
     let arch = std::env::consts::ARCH;
 
-    let valid_assets: Vec<_> = release
+    let direct_assets: Vec<_> = release
         .assets
         .iter()
         .filter(|a| is_valid_appimage_asset(&a.name))
         .collect();
 
-    if valid_assets.is_empty() {
-        anyhow::bail!(
-            "no valid AppImage asset found in release {}",
-            release.tag_name
-        );
-    }
+    let mut zip_candidates: Vec<_> = release
+        .assets
+        .iter()
+        .filter(|a| is_candidate_zip_asset(&a.name))
+        .collect();
+    zip_candidates.sort_by_key(|a| std::cmp::Reverse(score_asset(&a.name, arch)));
 
-    let asset = if let Some(pref) = manual_asset {
+    fn find_matching_asset<'a>(
+        assets: &[&'a octocrab::models::repos::Asset],
+        pref: &str,
+    ) -> Option<&'a octocrab::models::repos::Asset> {
         let pref_trimmed = pref.trim();
-        // 1. Exact match
-        valid_assets
+        assets
             .iter()
+            .copied()
             .find(|a| a.name == pref_trimmed)
-            // 2. Case-insensitive exact match
             .or_else(|| {
-                valid_assets
+                assets
                     .iter()
+                    .copied()
                     .find(|a| a.name.eq_ignore_ascii_case(pref_trimmed))
             })
-            // 3. Substring / pattern match
             .or_else(|| {
                 let pref_lower = pref_trimmed.to_lowercase();
-                valid_assets
+                assets
                     .iter()
+                    .copied()
                     .find(|a| a.name.to_lowercase().contains(&pref_lower))
             })
-            // Fallback to highest scored asset
-            .unwrap_or_else(|| {
-                valid_assets
-                    .iter()
-                    .max_by_key(|a| score_asset(&a.name, arch))
-                    .unwrap()
-            })
+    }
+
+    let selected_asset = if let Some(pref) = manual_asset.map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some(found) = find_matching_asset(&direct_assets, pref) {
+            Some(found)
+        } else if let Some(zip_match) = find_matching_asset(&zip_candidates, pref) {
+            let verified = filter_verified_zip_assets(vec![zip_match]).await;
+            if let Some(found) = verified.into_iter().next() {
+                Some(found)
+            } else {
+                anyhow::bail!(
+                    "selected zip asset '{}' in release {} does not contain an AppImage",
+                    zip_match.name,
+                    release.tag_name
+                );
+            }
+        } else {
+            None
+        }
     } else {
-        // Smart mode: pick highest score
-        valid_assets
-            .iter()
-            .max_by_key(|a| score_asset(&a.name, arch))
-            .unwrap()
+        None
+    };
+
+    let asset = match selected_asset {
+        Some(found) => found,
+        None => {
+            let best_direct = direct_assets
+                .iter()
+                .copied()
+                .max_by_key(|a| score_asset(&a.name, arch));
+            let has_good_direct = best_direct
+                .map(|a| score_asset(&a.name, arch) >= 50)
+                .unwrap_or(false);
+
+            if has_good_direct {
+                best_direct.unwrap()
+            } else {
+                let verified_zips = filter_verified_zip_assets(zip_candidates).await;
+                direct_assets
+                    .into_iter()
+                    .chain(verified_zips)
+                    .max_by_key(|a| score_asset(&a.name, arch))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no valid AppImage asset (or .zip containing an AppImage) found in release {}",
+                            release.tag_name
+                        )
+                    })?
+            }
+        }
     };
 
     if asset.browser_download_url.scheme() != "https" {
@@ -428,6 +594,24 @@ mod tests {
 
         assert!(arm_score > intel_score);
         assert!(arm64_score > intel_score);
+    }
+
+    #[test]
+    fn test_candidate_zip_asset_filtering_and_scoring() {
+        assert!(is_candidate_zip_asset("melonDS-1.0-appimage-x86_64.zip"));
+        assert!(is_candidate_zip_asset("melonDS-1.0-linux-x86_64.zip"));
+        assert!(!is_candidate_zip_asset("melonDS-1.0-windows-x86_64.zip"));
+        assert!(!is_candidate_zip_asset("melonDS-1.0-macOS-universal.zip"));
+        assert!(!is_candidate_zip_asset("melonDS-1.0-win64.zip"));
+        assert!(!is_candidate_zip_asset("melonDS-1.0-source.zip"));
+        assert!(!is_candidate_zip_asset("melonDS-1.0-x86_64.AppImage"));
+
+        // Direct AppImage beats .zip wrapper for the same arch, and appimage-named .zip beats generic .zip.
+        let direct = score_asset("melonDS-1.0-x86_64.AppImage", "x86_64");
+        let appimage_zip = score_asset("melonDS-1.0-appimage-x86_64.zip", "x86_64");
+        let linux_zip = score_asset("melonDS-1.0-linux-x86_64.zip", "x86_64");
+        assert!(direct > appimage_zip);
+        assert!(appimage_zip > linux_zip);
     }
 
     #[tokio::test]

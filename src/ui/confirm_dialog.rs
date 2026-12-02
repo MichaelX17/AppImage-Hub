@@ -1,7 +1,7 @@
 use crate::app::ManagerApp;
+use crate::ui::fonts;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ButtonTone};
-use crate::ui::fonts;
 use eframe::egui::{self, RichText};
 
 pub fn render(ctx: &egui::Context, mgr: &mut ManagerApp) {

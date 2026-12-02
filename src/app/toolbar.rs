@@ -5,10 +5,10 @@
 //! on Narrow and Tight viewports.
 
 use super::*;
+use crate::ui::fonts;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ButtonTone};
-use crate::ui::fonts;
-use eframe::egui::{Align, CornerRadius, Layout, Margin, RichText, Stroke, vec2};
+use eframe::egui::{vec2, Align, CornerRadius, Layout, Margin, RichText, Stroke};
 
 impl ManagerApp {
     pub(crate) fn render_canvas_header(
@@ -166,7 +166,11 @@ impl ManagerApp {
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         icons::widget(ui, Icon::Search, 14.0, p.text_muted);
-                        let clear_w: f32 = if self.search_query.is_empty() { 0.0 } else { 20.0 };
+                        let clear_w: f32 = if self.search_query.is_empty() {
+                            0.0
+                        } else {
+                            20.0
+                        };
                         ui.add_sized(
                             [(width - 54.0 - clear_w).max(52.0), 22.0],
                             egui::TextEdit::singleline(&mut self.search_query)
@@ -255,7 +259,14 @@ impl ManagerApp {
         ui.painter().rect_stroke(
             rect,
             cr,
-            Stroke::new(1.0_f32, if is_open { theme::with_alpha(p.accent, 90) } else { p.border }),
+            Stroke::new(
+                1.0_f32,
+                if is_open {
+                    theme::with_alpha(p.accent, 90)
+                } else {
+                    p.border
+                },
+            ),
             egui::StrokeKind::Inside,
         );
         icons::paint(ui.painter(), Icon::Sliders, rect.center(), 15.0, fg);
@@ -288,7 +299,10 @@ impl ManagerApp {
         let checking = self.update_check.is_some();
         let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::click());
         let tip = if let Some(prog) = &self.update_check {
-            format!("Checking updates ({}%)…", (prog.fraction() * 100.0).round() as i32)
+            format!(
+                "Checking updates ({}%)…",
+                (prog.fraction() * 100.0).round() as i32
+            )
         } else {
             "Check all apps for updates".to_string()
         };
@@ -296,7 +310,9 @@ impl ManagerApp {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tip);
         let p = theme::current();
-        let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered() && !checking);
+        let hover = ui
+            .ctx()
+            .animate_bool_responsive(resp.id, resp.hovered() && !checking);
         let cr = CornerRadius::same(theme::RADIUS_PILL);
         let fill = if checking {
             p.accent_soft

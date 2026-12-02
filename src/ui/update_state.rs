@@ -10,11 +10,20 @@ use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ButtonTone};
 use crate::ui::{fonts, format};
 use eframe::egui::{
-    self, Align, CornerRadius, Layout, Margin, Rect, RichText, Sense, Stroke, pos2, vec2,
+    self, pos2, vec2, Align, CornerRadius, Layout, Margin, Rect, RichText, Sense, Stroke,
 };
 
-pub fn render(ctx: &egui::Context, mgr: &mut ManagerApp, size_class: SizeClass) {
-    render_toasts(ctx, mgr);
+pub fn render(
+    ctx: &egui::Context,
+    mgr: &mut ManagerApp,
+    size_class: SizeClass,
+    show_left_sidebar: bool,
+) {
+    // On desktop widths, notifications are rendered inside the left sidebar above
+    // the Settings button. Fall back to floating toasts only when the sidebar is hidden.
+    if !show_left_sidebar {
+        render_floating_toasts(ctx, mgr);
+    }
 
     let has_activity = !mgr.ops.is_empty() || !mgr.failed_ops.is_empty();
     if has_activity {
@@ -36,7 +45,10 @@ struct StatusToastAnim {
     dismiss_at: Option<f64>,
 }
 
-fn render_toasts(ctx: &egui::Context, mgr: &mut ManagerApp) {
+fn collect_notifications(
+    ctx: &egui::Context,
+    mgr: &mut ManagerApp,
+) -> (f64, Vec<(u8, String, bool, f32)>) {
     let now = ctx.input(|i| i.time);
     let anim_id = egui::Id::new("status_toast_anim");
 
@@ -96,6 +108,122 @@ fn render_toasts(ctx: &egui::Context, mgr: &mut ManagerApp) {
             messages.push((2, s.clone(), false, status_opacity));
         }
     }
+    (now, messages)
+}
+
+fn apply_notification_dismiss(
+    ctx: &egui::Context,
+    mgr: &mut ManagerApp,
+    dismiss_kind: Option<u8>,
+    now: f64,
+) {
+    let anim_id = egui::Id::new("status_toast_anim");
+    match dismiss_kind {
+        Some(0) => mgr.config_warning = None,
+        Some(1) => mgr.token_warning = None,
+        Some(2) => {
+            // Trigger smooth 0.5s fade-out on manual dismiss
+            if let Some(mut state) = ctx.data(|d| d.get_temp::<StatusToastAnim>(anim_id)) {
+                if state.dismiss_at.is_none() {
+                    state.dismiss_at = Some(now);
+                    ctx.data_mut(|d| d.insert_temp(anim_id, state));
+                    ctx.request_repaint();
+                }
+            } else {
+                mgr.status = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Renders active in-app notifications docked inside the left sidebar,
+/// directly above the Settings button.
+pub fn render_sidebar_notifications(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
+    let ctx = ui.ctx().clone();
+    let (now, messages) = collect_notifications(&ctx, mgr);
+    if messages.is_empty() {
+        return;
+    }
+
+    let card_w = ui.available_width().max(120.0);
+    let mut dismiss_kind: Option<u8> = None;
+
+    for (kind, text, is_warning, opacity) in messages.iter().rev() {
+        let p = theme::current();
+        let accent_col = if *is_warning { p.warning } else { p.accent };
+        let fill = if *is_warning {
+            theme::lerp_color(p.surface, p.warning, 0.08)
+        } else {
+            p.surface
+        };
+        let stroke_col = if *is_warning {
+            theme::lerp_color(p.border, p.warning, 0.45)
+        } else {
+            p.border
+        };
+
+        ui.scope(|ui| {
+            ui.multiply_opacity(*opacity);
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(1.0_f32, stroke_col))
+                .corner_radius(CornerRadius::same(p.radius_md.max(8)))
+                .inner_margin(Margin::symmetric(10, 9))
+                .show(ui, |ui| {
+                    ui.set_width((card_w - 20.0).max(100.0));
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            icons::widget(
+                                ui,
+                                if *is_warning {
+                                    Icon::AlertTriangle
+                                } else {
+                                    Icon::Info
+                                },
+                                13.5,
+                                accent_col,
+                            );
+                            ui.label(
+                                RichText::new(if *is_warning { "Notice" } else { "Status" })
+                                    .font(fonts::medium(11.0))
+                                    .color(if *is_warning {
+                                        p.warning
+                                    } else {
+                                        p.text_secondary
+                                    }),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::icon_button(ui, Icon::Close, 20.0, false, "Dismiss")
+                                    .clicked()
+                                {
+                                    dismiss_kind = Some(*kind);
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(text).font(fonts::regular(11.5)).color(
+                                if *is_warning {
+                                    p.warning
+                                } else {
+                                    p.text_primary
+                                },
+                            ))
+                            .wrap(),
+                        );
+                    });
+                });
+        });
+        ui.add_space(6.0);
+    }
+
+    apply_notification_dismiss(&ctx, mgr, dismiss_kind, now);
+}
+
+fn render_floating_toasts(ctx: &egui::Context, mgr: &mut ManagerApp) {
+    let (now, messages) = collect_notifications(ctx, mgr);
     if messages.is_empty() {
         return;
     }
@@ -138,13 +266,13 @@ fn render_toasts(ctx: &egui::Context, mgr: &mut ManagerApp) {
                                     ui.set_width((max_w - 86.0).max(120.0));
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(text)
-                                                .font(fonts::regular(12.5))
-                                                .color(if *is_warning {
+                                            RichText::new(text).font(fonts::regular(12.5)).color(
+                                                if *is_warning {
                                                     p.warning
                                                 } else {
                                                     p.text_primary
-                                                }),
+                                                },
+                                            ),
                                         )
                                         .wrap(),
                                     );
@@ -162,23 +290,7 @@ fn render_toasts(ctx: &egui::Context, mgr: &mut ManagerApp) {
             }
         });
 
-    match dismiss_kind {
-        Some(0) => mgr.config_warning = None,
-        Some(1) => mgr.token_warning = None,
-        Some(2) => {
-            // Trigger smooth 0.5s fade-out on manual dismiss
-            if let Some(mut state) = ctx.data(|d| d.get_temp::<StatusToastAnim>(anim_id)) {
-                if state.dismiss_at.is_none() {
-                    state.dismiss_at = Some(now);
-                    ctx.data_mut(|d| d.insert_temp(anim_id, state));
-                    ctx.request_repaint();
-                }
-            } else {
-                mgr.status = None;
-            }
-        }
-        _ => {}
-    }
+    apply_notification_dismiss(ctx, mgr, dismiss_kind, now);
 }
 
 fn render_floating_dock(ctx: &egui::Context, mgr: &mut ManagerApp, size_class: SizeClass) {
@@ -310,10 +422,12 @@ fn render_active_row(ui: &mut egui::Ui, op: &ActiveOp, cancel_id: &mut Option<St
 
         // Custom crisp pill progress track
         let p = theme::current();
-        let (bar_rect, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-        ui.painter()
-            .rect_filled(bar_rect, CornerRadius::same(theme::RADIUS_PILL), p.neutral_soft);
+        let (bar_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+        ui.painter().rect_filled(
+            bar_rect,
+            CornerRadius::same(theme::RADIUS_PILL),
+            p.neutral_soft,
+        );
         let fill_w = (bar_rect.width() * fraction).max(6.0);
         let fill_rect = Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height()));
         ui.painter()
@@ -384,8 +498,14 @@ fn render_failed_rows(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(f.retry.is_some(), |ui| {
-                    if theme::pill_action(ui, Some(Icon::Refresh), "Retry", ButtonTone::Primary, 28.0)
-                        .clicked()
+                    if theme::pill_action(
+                        ui,
+                        Some(Icon::Refresh),
+                        "Retry",
+                        ButtonTone::Primary,
+                        28.0,
+                    )
+                    .clicked()
                     {
                         *retry_idx = Some(i);
                     }

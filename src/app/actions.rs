@@ -632,7 +632,10 @@ impl ManagerApp {
             }));
         }
         self.close_settings(ctx);
-        self.status = Some(format!("Settings saved. AppImages folder: {}", path.display()));
+        self.status = Some(format!(
+            "Settings saved. AppImages folder: {}",
+            path.display()
+        ));
         self.start_background_storage_scan(ctx, false);
     }
 
@@ -860,13 +863,29 @@ impl ManagerApp {
         }
     }
 
+    /// Number of available updates that do not already have an active download/update in flight.
+    pub(crate) fn pending_updates_not_in_flight(&self) -> usize {
+        self.update_available
+            .keys()
+            .filter(|app_id| {
+                !self
+                    .ops
+                    .values()
+                    .any(|op| op.app_id.as_deref() == Some(app_id.as_str()))
+            })
+            .count()
+    }
+
     pub(crate) fn update_all(&mut self) {
-        if !self.ops.is_empty() {
-            return;
-        }
         let updates: Vec<(String, AvailableUpdate)> = self
             .update_available
             .iter()
+            .filter(|(app_id, _)| {
+                !self
+                    .ops
+                    .values()
+                    .any(|op| op.app_id.as_deref() == Some(app_id.as_str()))
+            })
             .map(|(app_id, update)| (app_id.clone(), update.clone()))
             .collect();
         for (app_id, update) in updates {
@@ -1381,7 +1400,6 @@ pub(crate) fn sync_metadata_files_in(config: &Arc<Mutex<Config>>) -> MetadataSyn
 }
 
 impl ManagerApp {
-
     pub(crate) fn updates_available_count(&self) -> usize {
         self.update_available.len()
     }
@@ -1637,10 +1655,18 @@ impl ManagerApp {
                     None
                 };
                 let path = PathBuf::from(form.local_path.trim());
-                if path.exists() && !crate::downloader::is_elf_file(&path) {
-                    self.status =
-                        Some("Selected file is not an AppImage (missing ELF header).".into());
-                    return;
+                if path.exists() {
+                    if crate::zip_appimage::is_zip_file(&path) {
+                        if !crate::zip_appimage::zip_contains_appimage(&path) {
+                            self.status =
+                                Some("Selected .zip archive does not contain an AppImage.".into());
+                            return;
+                        }
+                    } else if !crate::downloader::is_elf_file(&path) {
+                        self.status =
+                            Some("Selected file is not an AppImage (missing ELF header).".into());
+                        return;
+                    }
                 }
                 let asset_preference = repo.as_ref().and(asset_preference);
                 self.import_local(ImportRequest {

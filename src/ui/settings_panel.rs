@@ -13,8 +13,8 @@ use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ButtonTone};
 use crate::ui::{colorpick, fonts};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Margin, RichText, Sense, Stroke, StrokeKind, pos2,
-    vec2,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, Margin, RichText, Sense, Stroke,
+    StrokeKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -100,9 +100,15 @@ pub fn render(ui: &mut egui::Ui, mgr: &mut ManagerApp, size_class: SizeClass) {
 
     // ── Header ───────────────────────────────────────────────────────────
     ui.horizontal(|ui| {
-        if theme::pill_action(ui, Some(Icon::ChevronLeft), "Back", ButtonTone::Secondary, 32.0)
-            .on_hover_text("Return to AppImages (Esc)")
-            .clicked()
+        if theme::pill_action(
+            ui,
+            Some(Icon::ChevronLeft),
+            "Back",
+            ButtonTone::Secondary,
+            32.0,
+        )
+        .on_hover_text("Return to AppImages (Esc)")
+        .clicked()
         {
             mgr.close_settings(ui.ctx());
             return;
@@ -201,8 +207,14 @@ pub fn render(ui: &mut egui::Ui, mgr: &mut ManagerApp, size_class: SizeClass) {
     theme::divider(ui);
     ui.add_space(theme::SPACE_SM);
     ui.horizontal(|ui| {
-        if theme::pill_action(ui, Some(Icon::Check), "Save Settings", ButtonTone::Primary, 36.0)
-            .clicked()
+        if theme::pill_action(
+            ui,
+            Some(Icon::Check),
+            "Save Settings",
+            ButtonTone::Primary,
+            36.0,
+        )
+        .clicked()
         {
             mgr.save_settings(ui.ctx());
         }
@@ -465,8 +477,14 @@ fn render_appearance_tab(ui: &mut egui::Ui, mgr: &mut ManagerApp) -> bool {
             "Reset appearance",
             Some("Restore clean default detail colors for the selected Dark or Light mode."),
             |ui| {
-                if theme::pill_action(ui, Some(Icon::Refresh), "Reset Defaults", ButtonTone::Secondary, 30.0)
-                    .clicked()
+                if theme::pill_action(
+                    ui,
+                    Some(Icon::Refresh),
+                    "Reset Defaults",
+                    ButtonTone::Secondary,
+                    30.0,
+                )
+                .clicked()
                 {
                     let keep_mode = mgr.settings_form.theme.mode;
                     mgr.settings_form.theme = ThemeSettings {
@@ -529,12 +547,7 @@ fn render_appearance_tab(ui: &mut egui::Ui, mgr: &mut ManagerApp) -> bool {
     changed
 }
 
-fn preset_tile(
-    ui: &mut egui::Ui,
-    preset: &theme::ThemePreset,
-    selected: bool,
-    width: f32,
-) -> bool {
+fn preset_tile(ui: &mut egui::Ui, preset: &theme::ThemePreset, selected: bool, width: f32) -> bool {
     let height = 56.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -684,8 +697,14 @@ fn render_storage_tab(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
                     .vertical_align(Align::Center)
                     .desired_width(input_w),
             );
-            if theme::pill_action(ui, Some(Icon::Folder), "Browse", ButtonTone::Secondary, 38.0)
-                .clicked()
+            if theme::pill_action(
+                ui,
+                Some(Icon::Folder),
+                "Browse",
+                ButtonTone::Secondary,
+                38.0,
+            )
+            .clicked()
             {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title("Choose AppImage storage folder")

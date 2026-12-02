@@ -199,7 +199,7 @@ where
         .with_context(|| format!("failed syncing {}", dest.display()))?;
     drop(file);
 
-    ensure_elf_header(dest)?;
+    ensure_appimage_or_zip_header(dest)?;
 
     on_progress(DownloadProgressInfo {
         downloaded,
@@ -234,8 +234,17 @@ pub fn is_elf_file(path: &Path) -> bool {
 }
 
 /// A downloaded AppImage must at least look like an ELF executable.
-fn ensure_elf_header(path: &Path) -> Result<()> {
+pub fn ensure_elf_header(path: &Path) -> Result<()> {
     if !is_elf_file(path) {
+        bail!("downloaded file is not an AppImage (missing ELF header)");
+    }
+    Ok(())
+}
+
+/// Accepts either a raw ELF AppImage or a `.zip` archive (which is unpacked and
+/// ELF-verified during transfer finalization).
+fn ensure_appimage_or_zip_header(path: &Path) -> Result<()> {
+    if !is_elf_file(path) && !crate::zip_appimage::is_zip_file(path) {
         bail!("downloaded file is not an AppImage (missing ELF header)");
     }
     Ok(())

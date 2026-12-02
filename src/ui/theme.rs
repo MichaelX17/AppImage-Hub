@@ -10,8 +10,8 @@ use crate::config::{ThemeMode, ThemeSettings};
 use crate::ui::fonts;
 use crate::ui::icons::{self, Icon};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Style,
-    Visuals, pos2, vec2,
+    self, pos2, vec2, Align2, Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke,
+    StrokeKind, Style, Visuals,
 };
 use std::cell::Cell;
 
@@ -227,17 +227,11 @@ impl Palette {
             }
             None => {
                 if light {
-                    (
-                        lerp_color(surface, Color32::from_rgb(15, 15, 26), 0.08),
-                        lerp_color(surface, Color32::from_rgb(15, 15, 26), 0.16),
-                        lerp_color(base_bg, Color32::from_rgb(15, 15, 26), 0.07),
-                    )
+                    let b = Color32::from_rgb(0xDA, 0xDA, 0xDA);
+                    (b, darken(b, 0.14), b)
                 } else {
-                    (
-                        lerp_color(surface, Color32::WHITE, 0.065),
-                        lerp_color(surface, Color32::WHITE, 0.14),
-                        lerp_color(base_bg, Color32::WHITE, 0.055),
-                    )
+                    let b = Color32::from_rgb(0x29, 0x29, 0x29);
+                    (b, lighten(b, 0.14), b)
                 }
             }
         };
@@ -758,7 +752,9 @@ pub fn pill_action(
 
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered() && ui.is_enabled());
+    let hover = ui
+        .ctx()
+        .animate_bool_responsive(resp.id, resp.hovered() && ui.is_enabled());
     let enabled_alpha = if ui.is_enabled() { 1.0_f32 } else { 0.42_f32 };
 
     let (base_fill, hover_fill, fg, border_col) = match tone {
@@ -784,7 +780,11 @@ pub fn pill_action(
         ButtonTone::SubtleAccent => (
             with_alpha(p.accent, if p.light { 24 } else { 32 }),
             with_alpha(p.accent, if p.light { 42 } else { 54 }),
-            if p.light { p.accent } else { lighten(p.accent, 0.22) },
+            if p.light {
+                p.accent
+            } else {
+                lighten(p.accent, 0.22)
+            },
             with_alpha(p.accent, if p.light { 48 } else { 58 }),
         ),
     };
@@ -876,19 +876,18 @@ pub fn icon_button(
 }
 
 /// Modern menu item inside a floating popover (icon + label, full-width hover pill).
-pub fn popover_item(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    label: &str,
-    danger: bool,
-) -> egui::Response {
+pub fn popover_item(ui: &mut egui::Ui, icon: Icon, label: &str, danger: bool) -> egui::Response {
     let p = current();
     let w = ui.available_width().max(160.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, MENU_ITEM_HEIGHT), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hover = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
 
-    let hover_bg = if danger { p.danger_soft } else { p.surface_hover };
+    let hover_bg = if danger {
+        p.danger_soft
+    } else {
+        p.surface_hover
+    };
     let fill = lerp_color(Color32::TRANSPARENT, hover_bg, hover);
     let fg = if danger {
         p.danger
@@ -990,13 +989,23 @@ pub fn nav_item(
             pos2(rect.right() - 10.0 - pill_w / 2.0, rect.center().y),
             vec2(pill_w, 19.0),
         );
-        let (pill_bg, pill_fg) = if highlight {
-            (p.accent, p.on_accent)
+        let (pill_bg, pill_fg, pill_stroke) = if highlight {
+            (p.accent, p.on_accent, None)
+        } else if active {
+            (p.surface_raised, p.text_primary, Some(p.border))
         } else {
-            (p.neutral_soft, p.text_muted)
+            (p.surface_raised, p.text_secondary, Some(p.border))
         };
         ui.painter()
             .rect_filled(pill_rect, CornerRadius::same(RADIUS_PILL), pill_bg);
+        if let Some(stroke_col) = pill_stroke {
+            ui.painter().rect_stroke(
+                pill_rect,
+                CornerRadius::same(RADIUS_PILL),
+                Stroke::new(1.0_f32, stroke_col),
+                StrokeKind::Inside,
+            );
+        }
         ui.painter().text(
             pill_rect.center(),
             Align2::CENTER_CENTER,
@@ -1014,11 +1023,11 @@ pub fn keycap(ui: &mut egui::Ui, text: &str) {
     let p = current();
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), fonts::mono(10.0), p.text_muted);
+        .layout_no_wrap(text.to_owned(), fonts::mono(10.0), p.text_secondary);
     let desired = vec2(galley.size().x + 10.0, 20.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let cr = CornerRadius::same(5);
-    ui.painter().rect_filled(rect, cr, p.neutral_soft);
+    ui.painter().rect_filled(rect, cr, p.surface_raised);
     ui.painter()
         .rect_stroke(rect, cr, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
     ui.painter().galley(
@@ -1027,7 +1036,7 @@ pub fn keycap(ui: &mut egui::Ui, text: &str) {
             rect.center().y - galley.size().y / 2.0,
         ),
         galley,
-        p.text_muted,
+        p.text_secondary,
     );
 }
 
@@ -1060,8 +1069,12 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, kind: BadgeKind) -> egui::Resp
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let cr = CornerRadius::same(RADIUS_PILL);
     ui.painter().rect_filled(rect, cr, bg);
-    ui.painter()
-        .rect_stroke(rect, cr, Stroke::new(1.0_f32, with_alpha(fg, 36)), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        rect,
+        cr,
+        Stroke::new(1.0_f32, with_alpha(fg, 36)),
+        StrokeKind::Inside,
+    );
     ui.painter()
         .circle_filled(pos2(rect.left() + 10.0, rect.center().y), 2.8, fg);
     ui.painter().galley(
@@ -1089,7 +1102,11 @@ fn pill(button: egui::Button<'static>, fill: Color32, min_width: f32) -> egui::B
 pub fn primary_button(text: impl Into<String>) -> egui::Button<'static> {
     let p = current();
     pill(
-        egui::Button::new(RichText::new(text.into()).font(fonts::bold(13.0)).color(p.on_accent)),
+        egui::Button::new(
+            RichText::new(text.into())
+                .font(fonts::bold(13.0))
+                .color(p.on_accent),
+        ),
         p.accent,
         84.0,
     )
@@ -1099,7 +1116,11 @@ pub fn primary_button(text: impl Into<String>) -> egui::Button<'static> {
 pub fn secondary_button(text: impl Into<String>) -> egui::Button<'static> {
     let p = current();
     pill(
-        egui::Button::new(RichText::new(text.into()).font(fonts::medium(13.0)).color(p.text_primary)),
+        egui::Button::new(
+            RichText::new(text.into())
+                .font(fonts::medium(13.0))
+                .color(p.text_primary),
+        ),
         p.neutral,
         84.0,
     )
@@ -1108,7 +1129,11 @@ pub fn secondary_button(text: impl Into<String>) -> egui::Button<'static> {
 pub fn danger_button(text: impl Into<String>) -> egui::Button<'static> {
     let p = current();
     pill(
-        egui::Button::new(RichText::new(text.into()).font(fonts::bold(13.0)).color(Color32::WHITE)),
+        egui::Button::new(
+            RichText::new(text.into())
+                .font(fonts::bold(13.0))
+                .color(Color32::WHITE),
+        ),
         p.danger,
         84.0,
     )
@@ -1118,7 +1143,11 @@ pub fn danger_button(text: impl Into<String>) -> egui::Button<'static> {
 pub fn ghost_button(text: impl Into<String>) -> egui::Button<'static> {
     let p = current();
     pill(
-        egui::Button::new(RichText::new(text.into()).font(fonts::medium(13.0)).color(p.text_secondary)),
+        egui::Button::new(
+            RichText::new(text.into())
+                .font(fonts::medium(13.0))
+                .color(p.text_secondary),
+        ),
         p.surface_raised,
         64.0,
     )
@@ -1150,8 +1179,11 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
     let knob_center = pos2(knob_x, rect.center().y);
     let knob_color = if *on { p.on_accent } else { Color32::WHITE };
-    ui.painter()
-        .circle_filled(knob_center + vec2(0.0, 1.0), knob_r, Color32::from_black_alpha(38));
+    ui.painter().circle_filled(
+        knob_center + vec2(0.0, 1.0),
+        knob_r,
+        Color32::from_black_alpha(38),
+    );
     ui.painter().circle_filled(knob_center, knob_r, knob_color);
 
     resp
@@ -1349,6 +1381,10 @@ mod tests {
         assert!(light.light);
         assert_ne!(dark.bg, light.bg);
         assert_ne!(dark.text_primary, light.text_primary);
+        assert_eq!(dark.border, Color32::from_rgb(0x29, 0x29, 0x29));
+        assert_eq!(dark.divider, Color32::from_rgb(0x29, 0x29, 0x29));
+        assert_eq!(light.border, Color32::from_rgb(0xDA, 0xDA, 0xDA));
+        assert_eq!(light.divider, Color32::from_rgb(0xDA, 0xDA, 0xDA));
     }
 
     #[test]

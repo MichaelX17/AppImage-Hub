@@ -1,9 +1,9 @@
 //! Modern First-Run Storage Setup Onboarding Screen.
 use super::*;
+use crate::ui::fonts;
 use crate::ui::icons::Icon;
 use crate::ui::theme::{self, ButtonTone};
-use crate::ui::fonts;
-use eframe::egui::{CornerRadius, Sense, vec2};
+use eframe::egui::{vec2, CornerRadius, Sense};
 
 impl ManagerApp {
     pub(crate) fn finish_first_run_setup(&mut self, ctx: &egui::Context, apps_dir: PathBuf) {
@@ -26,7 +26,10 @@ impl ManagerApp {
 
         self.first_run_setup = false;
         self.config_warning = None;
-        self.status = Some(format!("AppImages will be stored in {}", apps_dir.display()));
+        self.status = Some(format!(
+            "AppImages will be stored in {}",
+            apps_dir.display()
+        ));
         self.start_background_storage_scan(ctx, false);
     }
 
@@ -42,7 +45,8 @@ impl ManagerApp {
 
                 ui.add_space(top_pad);
                 ui.vertical_centered(|ui| {
-                    let (card_rect, _) = ui.allocate_exact_size(vec2(card_w, 340.0), Sense::hover());
+                    let (card_rect, _) =
+                        ui.allocate_exact_size(vec2(card_w, 340.0), Sense::hover());
                     theme::paint_bento_card(ui.painter(), card_rect, 0.0, false);
 
                     let inner = card_rect.shrink(28.0);
@@ -66,9 +70,11 @@ impl ManagerApp {
                     child.add_space(6.0);
                     child.add(
                         egui::Label::new(
-                            RichText::new("Choose a folder where your managed AppImages will live.")
-                                .font(fonts::regular(13.5))
-                                .color(theme::text_secondary()),
+                            RichText::new(
+                                "Choose a folder where your managed AppImages will live.",
+                            )
+                            .font(fonts::regular(13.5))
+                            .color(theme::text_secondary()),
                         )
                         .wrap(),
                     );

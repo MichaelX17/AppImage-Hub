@@ -7,7 +7,7 @@ use crate::app::{ManagerApp, NavFilter, ViewMode};
 use crate::ui::icons::{self, Icon};
 use crate::ui::{fonts, theme};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Key, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2,
+    self, pos2, vec2, Align2, Color32, CornerRadius, Key, Rect, RichText, Sense, Stroke, StrokeKind,
 };
 
 #[derive(Default)]
@@ -171,9 +171,9 @@ pub fn render(ctx: &egui::Context, mgr: &mut ManagerApp) {
                                     if items.is_empty() {
                                         ui.add_space(20.0);
                                         ui.vertical_centered(|ui| {
-                                            ui.label(
-                                                theme::muted_label("No matching apps or commands."),
-                                            );
+                                            ui.label(theme::muted_label(
+                                                "No matching apps or commands.",
+                                            ));
                                         });
                                         ui.add_space(20.0);
                                         return;
@@ -183,12 +183,10 @@ pub fn render(ctx: &egui::Context, mgr: &mut ManagerApp) {
                                     for (idx, item) in items.iter().enumerate() {
                                         let is_sel = idx == mgr.palette.selected;
                                         let row_w = ui.available_width();
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            vec2(row_w, 42.0),
-                                            Sense::click(),
-                                        );
-                                        let resp = resp
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        let (rect, resp) = ui
+                                            .allocate_exact_size(vec2(row_w, 42.0), Sense::click());
+                                        let resp =
+                                            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                         if resp.hovered() {
                                             mgr.palette.selected = idx;
                                         }
@@ -202,16 +200,16 @@ pub fn render(ctx: &egui::Context, mgr: &mut ManagerApp) {
                                             ui.painter().rect_stroke(
                                                 rect,
                                                 CornerRadius::same(p.radius_md),
-                                                Stroke::new(1.0_f32, theme::with_alpha(p.accent, 90)),
+                                                Stroke::new(
+                                                    1.0_f32,
+                                                    theme::with_alpha(p.accent, 90),
+                                                ),
                                                 StrokeKind::Inside,
                                             );
                                         }
 
-                                        let icon_col = if is_sel {
-                                            p.accent
-                                        } else {
-                                            p.text_secondary
-                                        };
+                                        let icon_col =
+                                            if is_sel { p.accent } else { p.text_secondary };
                                         icons::paint(
                                             ui.painter(),
                                             item.icon,

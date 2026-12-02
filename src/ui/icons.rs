@@ -2,7 +2,9 @@
 //!
 //! Zero external icon-font dependencies and crisp rendering at any DPI scale.
 
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
+use eframe::egui::{
+    self, pos2, vec2, Color32, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind,
+};
 use std::f32::consts::TAU;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +66,10 @@ pub fn paint_rotated(
         if angle == 0.0 {
             pos2(center.x + dx, center.y + dy)
         } else {
-            pos2(center.x + dx * cos - dy * sin, center.y + dx * sin + dy * cos)
+            pos2(
+                center.x + dx * cos - dy * sin,
+                center.y + dx * sin + dy * cos,
+            )
         }
     };
 

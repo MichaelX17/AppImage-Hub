@@ -11,7 +11,9 @@
 use super::*;
 use crate::ui::icons::{self, Icon};
 use crate::ui::{fonts, theme};
-use eframe::egui::{Color32, CornerRadius, Key, Layout, Margin, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use eframe::egui::{
+    pos2, vec2, Color32, CornerRadius, Key, Layout, Margin, Rect, Sense, Stroke, StrokeKind,
+};
 
 impl eframe::App for ManagerApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -25,6 +27,12 @@ impl eframe::App for ManagerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if crate::single_instance::take_focus_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
         self.poll_background_startup();
 
         if self.first_run_setup {
@@ -50,9 +58,7 @@ impl eframe::App for ManagerApp {
                 self.check_all_updates();
             }
         }
-        if self.startup_init_done
-            && !self.hub_update_check_started
-            && self.config_warning.is_none()
+        if self.startup_init_done && !self.hub_update_check_started && self.config_warning.is_none()
         {
             self.hub_update_check_started = true;
             self.check_hub_update_if_allowed();
@@ -119,7 +125,7 @@ impl eframe::App for ManagerApp {
         }
 
         // ── Floating Activity Dock, Toasts, Modals & Command Palette ─────
-        crate::ui::update_state::render(ctx, self, size_class);
+        crate::ui::update_state::render(ctx, self, size_class, show_left_sidebar);
         crate::ui::confirm_dialog::render(ctx, self);
         crate::ui::palette::render(ctx, self);
 
@@ -208,13 +214,19 @@ impl ManagerApp {
         let cmd_resp = cmd_resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Open Command Palette (Ctrl+K)");
-        let hover = ui.ctx().animate_bool_responsive(cmd_resp.id, cmd_resp.hovered());
+        let hover = ui
+            .ctx()
+            .animate_bool_responsive(cmd_resp.id, cmd_resp.hovered());
         let fill = theme::lerp_color(p.surface, p.surface_hover, hover * 0.7);
         let stroke = theme::lerp_color(p.border, p.border_hover, hover);
         let cr = CornerRadius::same(p.radius_md.max(8));
         ui.painter().rect_filled(cmd_rect, cr, fill);
-        ui.painter()
-            .rect_stroke(cmd_rect, cr, Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            cmd_rect,
+            cr,
+            Stroke::new(1.0_f32, stroke),
+            StrokeKind::Inside,
+        );
         icons::paint(
             ui.painter(),
             Icon::Search,
@@ -231,17 +243,23 @@ impl ManagerApp {
         );
         // Subtle ⌘K / ^K badge on right
         let k_rect = Rect::from_center_size(
-            pos2(cmd_rect.right() - 22.0, cmd_rect.center().y),
-            vec2(32.0, 18.0),
+            pos2(cmd_rect.right() - 25.0, cmd_rect.center().y),
+            vec2(38.0, 19.0),
         );
         ui.painter()
-            .rect_filled(k_rect, CornerRadius::same(5), p.neutral_soft);
+            .rect_filled(k_rect, CornerRadius::same(5), p.surface_raised);
+        ui.painter().rect_stroke(
+            k_rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0_f32, p.border),
+            StrokeKind::Inside,
+        );
         ui.painter().text(
             k_rect.center(),
             egui::Align2::CENTER_CENTER,
             "Ctrl K",
-            fonts::mono(9.0),
-            p.text_muted,
+            fonts::mono(9.5),
+            p.text_secondary,
         );
         if cmd_resp.clicked() {
             self.palette.toggle();
@@ -255,7 +273,11 @@ impl ManagerApp {
         let updates_count = self.updates_available_count();
         let nav_specs = [
             (NavFilter::All, Icon::AppsGrid, Some((total_apps, false))),
-            (NavFilter::Updates, Icon::Updates, Some((updates_count, true))),
+            (
+                NavFilter::Updates,
+                Icon::Updates,
+                Some((updates_count, true)),
+            ),
             (NavFilter::Github, Icon::GitBranch, None),
             (NavFilter::Local, Icon::HardDrive, None),
         ];
@@ -292,6 +314,8 @@ impl ManagerApp {
             }
             ui.add_space(6.0);
             theme::divider(ui);
+            ui.add_space(6.0);
+            crate::ui::update_state::render_sidebar_notifications(ui, self);
         });
     }
 

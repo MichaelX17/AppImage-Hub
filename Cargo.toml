@@ -49,6 +49,7 @@ zeroize = "1"             # wipe plaintext token buffers after use
 # Misc
 uuid = { version = "1", features = ["v4"] }
 libc = "0.2"              # O_NOFOLLOW for download temp files
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.dev]
 debug = 1        # line tables only (smaller/faster than full 2)

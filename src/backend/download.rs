@@ -184,10 +184,30 @@ pub(super) async fn finalize_transfer(
     temp: &Path,
     target: &Path,
 ) -> anyhow::Result<FinalizedTransfer> {
+    let mut extracted_temp: Option<PathBuf> = None;
     let result = async {
         let checksum = verify_download_checksum(http, checksum_url, temp).await?;
-        permissions::set_executable(temp)?;
-        downloader::atomic_replace(temp, target)?;
+        let final_temp = if crate::zip_appimage::is_zip_file(temp) {
+            let zip_src = temp.to_path_buf();
+            let extracted = downloader::temp_path_for(target);
+            let extracted_clone = extracted.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::zip_appimage::extract_appimage_from_zip(&zip_src, &extracted_clone)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("zip extraction task failed: {error}"))??;
+            let _ = std::fs::remove_file(temp);
+            extracted_temp = Some(extracted.clone());
+            extracted
+        } else {
+            downloader::ensure_elf_header(temp)?;
+            temp.to_path_buf()
+        };
+
+        permissions::set_executable(&final_temp)?;
+        downloader::atomic_replace(&final_temp, target)?;
+        extracted_temp = None;
+
         let hash_target = target.to_path_buf();
         let fingerprint = tokio::task::spawn_blocking(move || {
             crate::config::file_fingerprint_with_hash(&hash_target)
@@ -204,6 +224,9 @@ pub(super) async fn finalize_transfer(
     .await;
     if result.is_err() {
         let _ = std::fs::remove_file(temp);
+        if let Some(extracted) = extracted_temp {
+            let _ = std::fs::remove_file(extracted);
+        }
     }
     result
 }

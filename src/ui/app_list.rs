@@ -12,7 +12,7 @@ use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, BadgeKind, ButtonTone};
 use crate::ui::{fonts, format};
 use eframe::egui::{
-    self, Align, Align2, CornerRadius, Layout, Rect, RichText, Sense, Stroke, StrokeKind, vec2,
+    self, vec2, Align, Align2, CornerRadius, Layout, Rect, RichText, Sense, Stroke, StrokeKind,
 };
 use std::collections::HashMap;
 
@@ -106,6 +106,9 @@ pub(crate) fn render(
             {
                 render_bento_summary(ui, apps, mgr, size_class);
                 ui.add_space(theme::SPACE_LG);
+            } else if nav_filter == NavFilter::Updates && mgr.updates_available_count() > 0 {
+                render_updates_action_bar(ui, mgr, size_class);
+                ui.add_space(theme::SPACE_MD);
             }
 
             if sorted_apps.is_empty() {
@@ -126,6 +129,90 @@ pub(crate) fn render(
             };
             ui.add_space(bottom_pad);
         });
+}
+
+// ─── Updates Screen Action Bar ─────────────────────────────────────────────
+
+fn render_updates_action_bar(ui: &mut egui::Ui, mgr: &mut ManagerApp, size_class: SizeClass) {
+    let total_updates = mgr.updates_available_count();
+    let pending_updates = mgr.pending_updates_not_in_flight();
+    let p = theme::current();
+    let compact = matches!(size_class, SizeClass::Tight | SizeClass::Narrow);
+    let mut trigger_update_all = false;
+
+    theme::card_frame()
+        .inner_margin(egui::Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width()).max(160.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+
+                // Soft accent icon pill
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                ui.painter().rect_filled(
+                    icon_rect,
+                    CornerRadius::same(p.radius_md.max(8)),
+                    p.accent_soft,
+                );
+                icons::paint(ui.painter(), Icon::Updates, icon_rect.center(), 16.0, p.accent);
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let title = if total_updates == 1 {
+                        "1 update ready to install".to_string()
+                    } else {
+                        format!("{total_updates} updates ready to install")
+                    };
+                    ui.label(
+                        RichText::new(title)
+                            .font(fonts::bold(13.5))
+                            .color(p.text_primary),
+                    );
+                    if !compact {
+                        let subtitle = if pending_updates == 0 {
+                            "All available updates are currently downloading."
+                        } else {
+                            "Download and replace outdated AppImages while preserving your shortcuts."
+                        };
+                        ui.label(
+                            RichText::new(subtitle)
+                                .font(fonts::regular(11.5))
+                                .color(p.text_secondary),
+                        );
+                    }
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let btn_label = if pending_updates == 0 {
+                        "Updating…".to_string()
+                    } else if total_updates > 1 {
+                        format!("Update All ({pending_updates})")
+                    } else {
+                        "Update All".to_string()
+                    };
+                    let resp = ui.add_enabled_ui(pending_updates > 0, |ui| {
+                        theme::pill_action(
+                            ui,
+                            Some(Icon::Download),
+                            &btn_label,
+                            ButtonTone::Primary,
+                            34.0,
+                        )
+                    });
+                    if resp
+                        .inner
+                        .on_hover_text("Download and install all available updates")
+                        .clicked()
+                    {
+                        trigger_update_all = true;
+                    }
+                });
+            });
+        });
+
+    if trigger_update_all {
+        mgr.update_all();
+    }
 }
 
 // ─── Bento Overview Strip ──────────────────────────────────────────────────
@@ -155,7 +242,9 @@ fn render_bento_summary(
     } else {
         1
     };
-    let tile_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(170.0);
+    let tile_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
+        .floor()
+        .max(170.0);
     let tile_h = 88.0;
 
     let mut trigger_update_all = false;
@@ -168,19 +257,27 @@ fn render_bento_summary(
     let tile_size = vec2(tile_w, tile_h);
 
     let draw_tile_1 = |ui: &mut egui::Ui| {
-        bento_stat_tile(ui, tile_size, false, Icon::AppsGrid, theme::text_muted(), "Library", |ui| {
-            ui.label(
-                RichText::new(format!("{total}"))
-                    .font(fonts::bold(21.0))
-                    .color(theme::text_primary()),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("{github_count} GitHub · {local_count} Local"))
-                    .font(fonts::regular(12.0))
-                    .color(theme::text_muted()),
-            );
-        });
+        bento_stat_tile(
+            ui,
+            tile_size,
+            false,
+            Icon::AppsGrid,
+            theme::text_muted(),
+            "Library",
+            |ui| {
+                ui.label(
+                    RichText::new(format!("{total}"))
+                        .font(fonts::bold(21.0))
+                        .color(theme::text_primary()),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("{github_count} GitHub · {local_count} Local"))
+                        .font(fonts::regular(12.0))
+                        .color(theme::text_muted()),
+                );
+            },
+        );
     };
 
     let draw_tile_2 = |ui: &mut egui::Ui, trigger_update_all: &mut bool| {
@@ -189,36 +286,44 @@ fn render_bento_summary(
         } else {
             (Icon::Check, theme::success())
         };
-        bento_stat_tile(ui, tile_size, updates_count > 0, ic, ic_col, "Updates", |ui| {
-            if updates_count > 0 {
-                ui.label(
-                    RichText::new(format!("{updates_count} ready"))
-                        .font(fonts::bold(17.0))
-                        .color(theme::text_primary()),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(!has_active_dl, |ui| {
-                        if theme::pill_action(
-                            ui,
-                            Some(Icon::Download),
-                            "Update All",
-                            ButtonTone::SubtleAccent,
-                            30.0,
-                        )
-                        .clicked()
-                        {
-                            *trigger_update_all = true;
-                        }
+        bento_stat_tile(
+            ui,
+            tile_size,
+            updates_count > 0,
+            ic,
+            ic_col,
+            "Updates",
+            |ui| {
+                if updates_count > 0 {
+                    ui.label(
+                        RichText::new(format!("{updates_count} ready"))
+                            .font(fonts::bold(17.0))
+                            .color(theme::text_primary()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(!has_active_dl, |ui| {
+                            if theme::pill_action(
+                                ui,
+                                Some(Icon::Download),
+                                "Update All",
+                                ButtonTone::SubtleAccent,
+                                30.0,
+                            )
+                            .clicked()
+                            {
+                                *trigger_update_all = true;
+                            }
+                        });
                     });
-                });
-            } else {
-                ui.label(
-                    RichText::new("All up to date")
-                        .font(fonts::medium(15.0))
-                        .color(theme::success()),
-                );
-            }
-        });
+                } else {
+                    ui.label(
+                        RichText::new("All up to date")
+                            .font(fonts::medium(15.0))
+                            .color(theme::success()),
+                    );
+                }
+            },
+        );
     };
 
     let draw_tile_3 = |ui: &mut egui::Ui, trigger_hub: &mut bool, trigger_check: &mut bool| {
@@ -373,10 +478,8 @@ fn bento_stat_tile(
     );
 
     // Bottom value/action row strictly pinned to the lower half of the tile
-    let bottom_rect = Rect::from_min_max(
-        egui::pos2(inner.left(), inner.bottom() - 32.0),
-        inner.max,
-    );
+    let bottom_rect =
+        Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 32.0), inner.max);
     let mut row_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(bottom_rect)
@@ -429,9 +532,10 @@ fn render_grid_card(
 
     let (downloading, failed_msg) = match mgr.app_download_state(&app.id) {
         AppDownloadState::Downloading => (true, None),
-        AppDownloadState::Failed(failed) => {
-            (false, Some((failed.message.clone(), failed.retry.is_some())))
-        }
+        AppDownloadState::Failed(failed) => (
+            false,
+            Some((failed.message.clone(), failed.retry.is_some())),
+        ),
         AppDownloadState::Idle => (false, None),
     };
 
@@ -702,9 +806,10 @@ fn render_list_row(
 
     let (downloading, failed_msg) = match mgr.app_download_state(&app.id) {
         AppDownloadState::Downloading => (true, None),
-        AppDownloadState::Failed(failed) => {
-            (false, Some((failed.message.clone(), failed.retry.is_some())))
-        }
+        AppDownloadState::Failed(failed) => (
+            false,
+            Some((failed.message.clone(), failed.retry.is_some())),
+        ),
         AppDownloadState::Idle => (false, None),
     };
 
@@ -904,8 +1009,14 @@ fn render_list_row(
                 {
                     actions.launch = true;
                 }
-            } else if theme::pill_action(ui, Some(Icon::Play), "Launch", ButtonTone::Secondary, 30.0)
-                .clicked()
+            } else if theme::pill_action(
+                ui,
+                Some(Icon::Play),
+                "Launch",
+                ButtonTone::Secondary,
+                30.0,
+            )
+            .clicked()
             {
                 actions.launch = true;
             }
@@ -947,11 +1058,7 @@ fn render_list_row(
 /// Strips verbose `https://github.com/` prefixes so cards show crisp `owner/repo` labels.
 fn short_repo_label(repo: &str) -> &str {
     let trimmed = repo.trim().trim_end_matches('/');
-    for prefix in [
-        "https://github.com/",
-        "http://github.com/",
-        "github.com/",
-    ] {
+    for prefix in ["https://github.com/", "http://github.com/", "github.com/"] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             return rest;
         }
@@ -962,6 +1069,10 @@ fn short_repo_label(repo: &str) -> &str {
 /// Normalizes a stored GitHub repository string into a full `https://github.com/owner/repo` URL.
 fn github_repo_web_url(repo: &str) -> String {
     let clean = short_repo_label(repo)
+        .split("/releases")
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
         .trim_end_matches(".git")
         .trim_end_matches('/');
     if clean.starts_with("https://") || clean.starts_with("http://") {
@@ -981,12 +1092,7 @@ struct RepoHoverState {
 
 /// Renders an app's GitHub repository label and, after hovering for more than 3 seconds,
 /// displays a floating "Go to GitHub" button to open the repository in the web browser.
-fn render_github_repo_label(
-    ui: &mut egui::Ui,
-    app_id: &str,
-    repo: &str,
-    show_branch_icon: bool,
-) {
+fn render_github_repo_label(ui: &mut egui::Ui, app_id: &str, repo: &str, show_branch_icon: bool) {
     let state_id = ui.make_persistent_id(("repo_hover_state", app_id));
     let mut state = ui.data(|d| d.get_temp::<RepoHoverState>(state_id).unwrap_or_default());
 
@@ -1065,9 +1171,7 @@ fn render_github_repo_label(
                     .clicked()
                     {
                         let url = github_repo_web_url(repo);
-                        if std::process::Command::new("xdg-open").arg(&url).spawn().is_err() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                        }
+                        crate::launcher::open_external_url(url);
                         state.popup_open = false;
                         state.hover_started = None;
                     }
@@ -1267,7 +1371,7 @@ fn apply_card_actions(
     }
     if actions.show_folder {
         if let Some(dir) = app.local_path.parent() {
-            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+            crate::launcher::open_directory(dir);
         }
     }
     if actions.delete {
@@ -1292,10 +1396,13 @@ fn render_icon(ui: &mut egui::Ui, app: &AppEntry, icon_uri: Option<&str>, size: 
 
     let p = theme::current();
     let rounding = CornerRadius::same((size * 0.25).round() as u8);
-    ui.painter()
-        .rect_filled(rect, rounding, p.surface_raised);
-    ui.painter()
-        .rect_stroke(rect, rounding, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
+    ui.painter().rect_filled(rect, rounding, p.surface_raised);
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0_f32, p.border),
+        StrokeKind::Inside,
+    );
 
     // Zero filesystem syscalls per frame: `icon_uri` was pre-resolved once in AppSnapshotCache.
     if let Some(uri) = icon_uri {
@@ -1333,8 +1440,11 @@ fn render_empty_state(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
         let p = theme::current();
         ui.painter()
             .circle_filled(rect.center(), 36.0, p.accent_soft);
-        ui.painter()
-            .circle_stroke(rect.center(), 36.0, Stroke::new(1.0_f32, theme::with_alpha(p.accent, 110)));
+        ui.painter().circle_stroke(
+            rect.center(),
+            36.0,
+            Stroke::new(1.0_f32, theme::with_alpha(p.accent, 110)),
+        );
         icons::paint(ui.painter(), Icon::AppsGrid, rect.center(), 28.0, p.accent);
 
         ui.add_space(theme::SPACE_LG);
@@ -1351,8 +1461,14 @@ fn render_empty_state(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
             .font(fonts::regular(13.5)),
         );
         ui.add_space(theme::SPACE_XL);
-        if theme::pill_action(ui, Some(Icon::Plus), "Add AppImage", ButtonTone::Primary, 38.0)
-            .clicked()
+        if theme::pill_action(
+            ui,
+            Some(Icon::Plus),
+            "Add AppImage",
+            ButtonTone::Primary,
+            38.0,
+        )
+        .clicked()
         {
             mgr.open_add_form();
         }
@@ -1365,7 +1481,13 @@ fn render_filtered_empty_state(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
         let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
         ui.painter()
             .circle_filled(rect.center(), 28.0, theme::surface_raised());
-        icons::paint(ui.painter(), Icon::Search, rect.center(), 22.0, theme::text_muted());
+        icons::paint(
+            ui.painter(),
+            Icon::Search,
+            rect.center(),
+            22.0,
+            theme::text_muted(),
+        );
 
         ui.add_space(theme::SPACE_MD);
         ui.label(
@@ -1385,7 +1507,10 @@ fn render_filtered_empty_state(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
     });
 }
 
-fn app_name_lower<'a>(app: &'a AppEntry, meta: &'a HashMap<String, CachedAppMeta>) -> std::borrow::Cow<'a, str> {
+fn app_name_lower<'a>(
+    app: &'a AppEntry,
+    meta: &'a HashMap<String, CachedAppMeta>,
+) -> std::borrow::Cow<'a, str> {
     if let Some(cached) = meta.get(&app.id) {
         std::borrow::Cow::Borrowed(cached.name_lower.as_str())
     } else {
@@ -1395,7 +1520,9 @@ fn app_name_lower<'a>(app: &'a AppEntry, meta: &'a HashMap<String, CachedAppMeta
 
 fn sort_apps(apps: &mut [&AppEntry], meta: &HashMap<String, CachedAppMeta>, sort_by: AppSortBy) {
     match sort_by {
-        AppSortBy::Name => apps.sort_by(|a, b| app_name_lower(a, meta).cmp(&app_name_lower(b, meta))),
+        AppSortBy::Name => {
+            apps.sort_by(|a, b| app_name_lower(a, meta).cmp(&app_name_lower(b, meta)))
+        }
         AppSortBy::Size => apps.sort_by(|a, b| {
             std::cmp::Reverse(app_size(a, meta))
                 .cmp(&std::cmp::Reverse(app_size(b, meta)))
@@ -1607,6 +1734,14 @@ mod tests {
         );
         assert_eq!(
             github_repo_web_url("github.com/MichaelX17/AppImage-Hub"),
+            "https://github.com/MichaelX17/AppImage-Hub"
+        );
+        assert_eq!(
+            github_repo_web_url("https://github.com/MichaelX17/AppImage-Hub/releases"),
+            "https://github.com/MichaelX17/AppImage-Hub"
+        );
+        assert_eq!(
+            github_repo_web_url("https://github.com/MichaelX17/AppImage-Hub/releases/latest"),
             "https://github.com/MichaelX17/AppImage-Hub"
         );
     }

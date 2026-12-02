@@ -78,8 +78,11 @@ impl ManagerApp {
             }
             BackendEvent::HubUpdateReady => {
                 self.hub_update_progress = None;
+                crate::single_instance::release_for_restart();
                 if let Some(target) = current_appimage_path() {
-                    let _ = std::process::Command::new(target).spawn();
+                    let _ = std::process::Command::new(target)
+                        .env(crate::single_instance::restart_env_var(), "1")
+                        .spawn();
                 }
                 std::process::exit(0);
             }

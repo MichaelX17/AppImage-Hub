@@ -3,8 +3,8 @@
 
 use crate::ui::theme;
 use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, Id, Sense, Stroke, TextureHandle, TextureOptions, Ui,
-    Vec2, pos2, vec2,
+    self, pos2, vec2, Color32, ColorImage, CornerRadius, Id, Sense, Stroke, TextureHandle,
+    TextureOptions, Ui, Vec2,
 };
 
 const PICKER_WIDTH: f32 = 216.0;
@@ -121,7 +121,8 @@ fn render_picker_body(ui: &mut Ui, id: Id, c: &mut Color32) -> bool {
     let mut changed = false;
 
     // Saturation (x) / Value (y) 2D square
-    let (sv_rect, sv_resp) = ui.allocate_exact_size(vec2(PICKER_WIDTH, 148.0), Sense::click_and_drag());
+    let (sv_rect, sv_resp) =
+        ui.allocate_exact_size(vec2(PICKER_WIDTH, 148.0), Sense::click_and_drag());
     if let Some(p) = sv_resp.interact_pointer_pos() {
         hsv[1] = ((p.x - sv_rect.left()) / sv_rect.width()).clamp(0.0, 1.0);
         hsv[2] = 1.0 - ((p.y - sv_rect.top()) / sv_rect.height()).clamp(0.0, 1.0);
@@ -148,13 +149,17 @@ fn render_picker_body(ui: &mut Ui, id: Id, c: &mut Color32) -> bool {
     );
     ui.painter()
         .circle_stroke(handle_pos, 7.0, Stroke::new(2.0_f32, Color32::WHITE));
-    ui.painter()
-        .circle_stroke(handle_pos, 8.2, Stroke::new(1.0_f32, Color32::from_black_alpha(150)));
+    ui.painter().circle_stroke(
+        handle_pos,
+        8.2,
+        Stroke::new(1.0_f32, Color32::from_black_alpha(150)),
+    );
 
     ui.add_space(10.0);
 
     // Hue bar
-    let (hue_rect, hue_resp) = ui.allocate_exact_size(vec2(PICKER_WIDTH, 14.0), Sense::click_and_drag());
+    let (hue_rect, hue_resp) =
+        ui.allocate_exact_size(vec2(PICKER_WIDTH, 14.0), Sense::click_and_drag());
     if let Some(p) = hue_resp.interact_pointer_pos() {
         hsv[0] = ((p.x - hue_rect.left()) / hue_rect.width()).clamp(0.0, 0.9999);
         changed = true;
@@ -169,7 +174,8 @@ fn render_picker_body(ui: &mut Ui, id: Id, c: &mut Color32) -> bool {
     );
     let hue_x = hue_rect.left() + hsv[0] * hue_rect.width();
     let hue_center = pos2(hue_x, hue_rect.center().y);
-    ui.painter().circle_filled(hue_center, 7.0, hsv_to_rgb(hsv[0], 1.0, 1.0));
+    ui.painter()
+        .circle_filled(hue_center, 7.0, hsv_to_rgb(hsv[0], 1.0, 1.0));
     ui.painter()
         .circle_stroke(hue_center, 7.0, Stroke::new(2.0_f32, Color32::WHITE));
 
@@ -248,7 +254,11 @@ fn sv_texture(ctx: &egui::Context, id: Id, hue: f32) -> TextureHandle {
         size: [W, H],
         pixels,
     };
-    let tex = ctx.load_texture(format!("colorpick_sv_{bucket}"), image, TextureOptions::LINEAR);
+    let tex = ctx.load_texture(
+        format!("colorpick_sv_{bucket}"),
+        image,
+        TextureOptions::LINEAR,
+    );
     ctx.data_mut(|d| d.insert_temp(id, (bucket, tex.clone())));
     tex
 }

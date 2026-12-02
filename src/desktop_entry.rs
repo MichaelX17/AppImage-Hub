@@ -449,6 +449,74 @@ fn install_hub_icon() {
     }
 }
 
+/// Removes stale `<Filename>{desktop_filename}</Filename>` entries from KDE
+/// Menu Editor (`applications-kmenuedit.menu`) `<Exclude>` blocks and from the
+/// `.hidden` menu's `<Include>` block so a re-enabled shortcut actually shows
+/// up in its assigned category (e.g. `Utilities`).
+///
+/// Returns `Some(updated_xml)` only when at least one stale entry was removed.
+fn unhide_in_kmenuedit_menu_content(xml: &str, desktop_filename: &str) -> Option<String> {
+    let target = format!("<Filename>{desktop_filename}</Filename>");
+    let mut menu_hidden_stack: Vec<bool> = Vec::new();
+    let mut in_exclude = false;
+    let mut in_include = false;
+    let mut modified = false;
+    let mut out = String::with_capacity(xml.len());
+
+    for segment in xml.split_inclusive('\n') {
+        let trimmed = segment.trim();
+        if trimmed == "<Menu>" {
+            menu_hidden_stack.push(false);
+        } else if trimmed == "</Menu>" {
+            menu_hidden_stack.pop();
+        } else if trimmed == "<Name>.hidden</Name>" {
+            if let Some(top) = menu_hidden_stack.last_mut() {
+                *top = true;
+            }
+        } else if trimmed == "<Exclude>" {
+            in_exclude = true;
+        } else if trimmed == "</Exclude>" {
+            in_exclude = false;
+        } else if trimmed == "<Include>" {
+            in_include = true;
+        } else if trimmed == "</Include>" {
+            in_include = false;
+        } else if trimmed == target
+            && (in_exclude || (in_include && menu_hidden_stack.last().copied().unwrap_or(false)))
+        {
+            modified = true;
+            continue;
+        }
+        out.push_str(segment);
+    }
+
+    modified.then_some(out)
+}
+
+/// Cleans stale KDE Menu Editor exclusions for `desktop_filename` in
+/// `~/.config/menus/applications-kmenuedit.menu`. Returns `true` if the file
+/// was updated so the caller knows to refresh the menu cache.
+fn unhide_in_kmenuedit_menu(desktop_filename: &str) -> bool {
+    let Some(config_dir) = dirs::config_dir() else {
+        return false;
+    };
+    let menu_path = config_dir.join("menus/applications-kmenuedit.menu");
+    let Ok(xml) = std::fs::read_to_string(&menu_path) else {
+        return false;
+    };
+    let Some(updated) = unhide_in_kmenuedit_menu_content(&xml, desktop_filename) else {
+        return false;
+    };
+    let tmp_path = menu_path.with_extension(format!("menu.tmp-{}", uuid::Uuid::new_v4().simple()));
+    if std::fs::write(&tmp_path, updated).is_ok() && std::fs::rename(&tmp_path, &menu_path).is_ok()
+    {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+        false
+    }
+}
+
 /// Rewrites or removes AppImage Hub's own shortcuts according to settings.
 /// Called on startup, after saving Settings, and after a self-update restart.
 pub fn sync_hub_shortcuts(create_menu: bool, create_desktop: bool, start_menu_category: &str) {
@@ -464,6 +532,9 @@ pub fn sync_hub_shortcuts(create_menu: bool, create_desktop: bool, start_menu_ca
                 let _ = std::fs::create_dir_all(&apps_dir);
                 let _ = std::fs::write(&path, &content);
                 let _ = set_entry_permissions(&path);
+                changed = true;
+            }
+            if unhide_in_kmenuedit_menu("appimage-hub.desktop") {
                 changed = true;
             }
         } else if path.exists() {
@@ -507,6 +578,7 @@ pub fn write_menu_entry(app: &AppEntry, applications_dir: &Path) -> Result<()> {
         }
     }
 
+    let _ = unhide_in_kmenuedit_menu(&filename);
     let _ = update_mimeapps_defaults(&filename, app.mime_types.as_deref());
     refresh_menu_cache(applications_dir);
     Ok(())
@@ -824,5 +896,47 @@ mod tests {
         assert!(!apps.join(name).exists());
         std::fs::remove_dir_all(base)?;
         Ok(())
+    }
+
+    #[test]
+    fn kmenuedit_unhide_removes_excludes_and_hidden_includes_only() {
+        let sample = "\
+<!DOCTYPE Menu PUBLIC '-//freedesktop//DTD Menu 1.0//EN' 'http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd'>
+<Menu>
+ <Menu>
+  <Name>Utilities</Name>
+  <Exclude>
+   <Filename>other-app.desktop</Filename>
+   <Filename>appimage-hub.desktop</Filename>
+  </Exclude>
+ </Menu>
+ <Menu>
+  <Name>Games</Name>
+  <Include>
+   <Filename>appimage-hub.desktop</Filename>
+  </Include>
+ </Menu>
+ <Menu>
+  <Name>.hidden</Name>
+  <Include>
+   <Filename>other-hidden.desktop</Filename>
+   <Filename>appimage-hub.desktop</Filename>
+  </Include>
+ </Menu>
+</Menu>
+";
+        let updated = unhide_in_kmenuedit_menu_content(sample, "appimage-hub.desktop")
+            .expect("should clean stale excludes and .hidden includes");
+        assert!(updated.contains("<Filename>other-app.desktop</Filename>"));
+        assert!(updated.contains("<Filename>other-hidden.desktop</Filename>"));
+        // Only the visible Games <Include> entry should remain.
+        assert_eq!(
+            updated
+                .matches("<Filename>appimage-hub.desktop</Filename>")
+                .count(),
+            1
+        );
+        // Second pass finds nothing left to remove.
+        assert!(unhide_in_kmenuedit_menu_content(&updated, "appimage-hub.desktop").is_none());
     }
 }

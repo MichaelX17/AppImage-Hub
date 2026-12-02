@@ -46,7 +46,11 @@ pub(crate) fn hub_update_is_available_robust(
     local_file_size: Option<u64>,
 ) -> bool {
     if let (Some(local_h), Some(remote_d)) = (local_hash, remote_digest) {
-        let clean_remote = remote_d.trim().strip_prefix("sha256:").unwrap_or(remote_d.trim()).trim();
+        let clean_remote = remote_d
+            .trim()
+            .strip_prefix("sha256:")
+            .unwrap_or(remote_d.trim())
+            .trim();
         let local_norm = local_h.trim().to_ascii_lowercase();
         let remote_norm = clean_remote.to_ascii_lowercase();
         eprintln!(
@@ -69,7 +73,9 @@ pub(crate) fn hub_update_is_available_robust(
         !(id_matches && size_matches)
     } else {
         // No hash and no saved fallback state: assume update is available.
-        eprintln!("[CheckHubUpdate] Neither digest nor fallback state available, triggering update");
+        eprintln!(
+            "[CheckHubUpdate] Neither digest nor fallback state available, triggering update"
+        );
         true
     }
 }
@@ -321,6 +327,13 @@ pub(crate) fn ensure_in_managed_folder(
     let dest = folder.join(filename);
 
     if source_path == dest {
+        return Ok(dest);
+    }
+
+    if crate::zip_appimage::is_zip_file(source_path) {
+        let tmp = crate::downloader::temp_path_for(&dest);
+        crate::zip_appimage::extract_appimage_from_zip(source_path, &tmp)?;
+        crate::downloader::atomic_replace(&tmp, &dest)?;
         return Ok(dest);
     }
 

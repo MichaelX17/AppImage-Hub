@@ -1,4 +1,3 @@
-use anyhow::Context;
 use crate::app::{
     apply_app_shortcuts, current_appimage_path, hub_update_is_available_robust, now_unix,
     refresh_existing_shortcuts, resolve_categories, token_is_present, update_check_cooldown_secs,
@@ -10,6 +9,7 @@ use crate::appmeta;
 use crate::config::{AppEntry, AppSource, Config};
 use crate::scan::{baseline_fingerprint, persist_baseline_fingerprint, verified_local_file_issue};
 use crate::{downloader, github, permissions, xdg};
+use anyhow::Context;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -152,55 +152,59 @@ pub(crate) fn spawn_backend(
                     }
                     BackendCommand::CheckHubUpdate => {
                         let octo_client = octo.clone();
-                        let result = tokio::time::timeout(
-                            API_REQUEST_TIMEOUT,
-                            async move {
-                                let (owner, repo) = ("MichaelX17", "AppImage-Hub");
-                                let release_res: Result<octocrab::models::repos::Release, _> = octo_client
+                        let result = tokio::time::timeout(API_REQUEST_TIMEOUT, async move {
+                            let (owner, repo) = ("MichaelX17", "AppImage-Hub");
+                            let release_res: Result<octocrab::models::repos::Release, _> =
+                                octo_client
                                     .repos(owner, repo)
                                     .releases()
                                     .get_by_tag("release")
                                     .await;
 
-                                let release = match release_res {
-                                    Ok(r) => r,
-                                    Err(_) => {
-                                        // Fall back to get_latest if specific tag "release" is not found
-                                        octo_client
-                                            .repos(owner, repo)
-                                            .releases()
-                                            .get_latest()
-                                            .await
-                                            .with_context(|| "failed to fetch release for MichaelX17/AppImage-Hub")?
-                                    }
-                                };
-
-                                let target_asset = release
-                                    .assets
-                                    .iter()
-                                    .find(|a| github::is_valid_appimage_asset(&a.name))
-                                    .cloned()
-                                    .ok_or_else(|| anyhow::anyhow!("no .AppImage asset found in release"))?;
-
-                                // Query the raw asset JSON from releases API endpoint to obtain the "digest" field if present.
-                                let asset_id_val = target_asset.id.0;
-                                let route = format!("/repos/{owner}/{repo}/releases/assets/{asset_id_val}");
-                                let raw_asset: Result<serde_json::Value, _> = octo_client.get(route, None::<&()>).await;
-                                let mut raw_digest: Option<String> = None;
-                                let mut raw_updated_at: Option<String> = None;
-
-                                if let Ok(val) = raw_asset {
-                                    if let Some(d) = val.get("digest").and_then(|v| v.as_str()) {
-                                        raw_digest = Some(d.to_string());
-                                    }
-                                    if let Some(u) = val.get("updated_at").and_then(|v| v.as_str()) {
-                                        raw_updated_at = Some(u.to_string());
-                                    }
+                            let release = match release_res {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    // Fall back to get_latest if specific tag "release" is not found
+                                    octo_client
+                                        .repos(owner, repo)
+                                        .releases()
+                                        .get_latest()
+                                        .await
+                                        .with_context(|| {
+                                            "failed to fetch release for MichaelX17/AppImage-Hub"
+                                        })?
                                 }
+                            };
 
-                                Ok::<_, anyhow::Error>((target_asset, raw_digest, raw_updated_at))
-                            },
-                        )
+                            let target_asset = release
+                                .assets
+                                .iter()
+                                .find(|a| github::is_valid_appimage_asset(&a.name))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("no .AppImage asset found in release")
+                                })?;
+
+                            // Query the raw asset JSON from releases API endpoint to obtain the "digest" field if present.
+                            let asset_id_val = target_asset.id.0;
+                            let route =
+                                format!("/repos/{owner}/{repo}/releases/assets/{asset_id_val}");
+                            let raw_asset: Result<serde_json::Value, _> =
+                                octo_client.get(route, None::<&()>).await;
+                            let mut raw_digest: Option<String> = None;
+                            let mut raw_updated_at: Option<String> = None;
+
+                            if let Ok(val) = raw_asset {
+                                if let Some(d) = val.get("digest").and_then(|v| v.as_str()) {
+                                    raw_digest = Some(d.to_string());
+                                }
+                                if let Some(u) = val.get("updated_at").and_then(|v| v.as_str()) {
+                                    raw_updated_at = Some(u.to_string());
+                                }
+                            }
+
+                            Ok::<_, anyhow::Error>((target_asset, raw_digest, raw_updated_at))
+                        })
                         .await;
 
                         match result {
@@ -210,7 +214,8 @@ pub(crate) fn spawn_backend(
                                     let path_clone = path.clone();
                                     tokio::task::spawn_blocking(move || {
                                         let hash = crate::config::sha256_file(&path_clone);
-                                        let size = std::fs::metadata(&path_clone).map(|m| m.len()).ok();
+                                        let size =
+                                            std::fs::metadata(&path_clone).map(|m| m.len()).ok();
                                         (hash, size)
                                     })
                                     .await

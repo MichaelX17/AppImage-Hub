@@ -689,7 +689,7 @@ fn render_form_fields(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
                 .clicked()
             {
                 if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("AppImage", &["AppImage", "appimage"])
+                    .add_filter("AppImage / ZIP", &["AppImage", "appimage", "zip", "ZIP"])
                     .pick_file()
                 {
                     mgr.side_panel_form.local_path = p.display().to_string();
@@ -968,11 +968,7 @@ fn segmented_row(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 
 fn segment_button(label: &str, selected: bool) -> egui::Button<'static> {
     let (fill, color, stroke) = if selected {
-        (
-            theme::accent(),
-            theme::on_accent(),
-            Stroke::NONE,
-        )
+        (theme::accent(), theme::on_accent(), Stroke::NONE)
     } else {
         (
             theme::surface_raised(),
