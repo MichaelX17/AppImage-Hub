@@ -74,10 +74,6 @@ Pushing `v<X.Y.Z>` automatically runs `.github/workflows/release.yml`:
    - Builds `AppImage-Hub-<X.Y.Z>-x86_64.AppImage` via `packaging/build-appimage.sh`.
    - Generates `AppImage-Hub-<X.Y.Z>-x86_64.AppImage.sha256`.
 2. **`publish-release`**:
-   - Creates (or updates) a **Draft GitHub Release** for `v<X.Y.Z>` with both the `.AppImage` and `.AppImage.sha256` assets attached.
+   - Creates (or updates) and **publishes** the GitHub Release for `v<X.Y.Z>` with both the `.AppImage` and `.AppImage.sha256` assets attached.
 
-You can also trigger `.github/workflows/release.yml` manually from **Actions → Release → Run workflow** (`workflow_dispatch`).
-
-To make the release live to users:
-1. Open **GitHub → Releases** for `MichaelX17/AppImage-Hub`.
-2. Review the **Draft** release for `v<X.Y.Z>` and click **Publish release**.
+You can also trigger `.github/workflows/release.yml` manually from **Actions → Release → Run workflow** (`workflow_dispatch`, with an optional `draft` toggle).
