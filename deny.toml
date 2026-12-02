@@ -1,12 +1,11 @@
 # cargo-deny configuration. Keep this list aligned with the dependencies that
 # actually ship; unknown licenses must be reviewed explicitly.
 [advisories]
-version = 2
 yanked = "warn"
+unmaintained = "workspace"
 ignore = []
 
 [licenses]
-version = 2
 confidence-threshold = 0.9
 allow = [
     "MIT",
@@ -25,12 +24,21 @@ allow = [
     "OpenSSL",
 ]
 
+# egui's bundled default fonts crate includes OFL-1.1 and Ubuntu-font-1.0 font files.
+[[licenses.exceptions]]
+crate = "epaint_default_fonts"
+allow = [
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
 deny = []
 
-[registries]
+[sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
