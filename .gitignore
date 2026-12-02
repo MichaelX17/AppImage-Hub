@@ -4,12 +4,15 @@
 !/.github/
 !/assets/
 !/packaging/
+!/scripts/
 !/src/
 !/tests/
 !/Cargo.lock
 !/Cargo.toml
 !/build.rs
 !/README.md
+!/PUBLISH.md
+!/RELEASE.md
 !/CHANGELOG.md
 !/LICENSE-MIT
 !/LICENSE-APACHE
