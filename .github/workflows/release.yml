@@ -47,14 +47,11 @@ jobs:
 
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
-            TAG_VERSION="${TAG#v}"
-            if [[ "$TAG_VERSION" != "$CARGO_VERSION" ]]; then
-              echo "Tag version ($TAG_VERSION) does not match Cargo.toml version ($CARGO_VERSION)" >&2
-              exit 1
-            fi
           else
             TAG="v${CARGO_VERSION}"
           fi
+
+          node scripts/release/release-tool.mjs verify --tag "$TAG"
 
           echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -85,17 +82,16 @@ jobs:
       - name: Build AppImage
         run: bash packaging/build-appimage.sh
 
-      - name: Generate SHA-256 checksum
+      - name: Generate and verify SHA-256 checksum
         id: checksum
         shell: bash
         run: |
           set -euo pipefail
           NAME="${{ steps.meta.outputs.appimage_name }}"
-          cd dist
-          sha256sum "$NAME" > "${NAME}.sha256"
-          HASH="$(awk '{print $1}' "${NAME}.sha256")"
+          node scripts/release/release-tool.mjs checksum --dir dist --version "${{ steps.meta.outputs.version }}"
+          node scripts/release/release-tool.mjs verify --dir dist --tag "${{ steps.meta.outputs.tag }}"
+          HASH="$(awk '{print $1}' "dist/${NAME}.sha256")"
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
-          cat "${NAME}.sha256"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
