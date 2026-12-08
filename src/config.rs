@@ -117,6 +117,20 @@ impl ThemeMode {
     }
 }
 
+/// Canvas background style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundStyle {
+    /// Flat theme background with a soft accent gradient across the top.
+    #[default]
+    Static,
+    /// Slowly drifting blurry light flares over the theme background.
+    Animated,
+}
+
+/// Default flare tint for the animated background (Cobalt Ocean).
+pub const DEFAULT_ANIMATED_BG_COLOR: [u8; 3] = [14, 132, 245];
+
 /// Persisted theme mode and detail color personalizations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -132,6 +146,12 @@ pub struct ThemeSettings {
     pub custom_detail_rgb: Option<[u8; 3]>,
     /// Card and panel corner roundness in points (6..=18, default 12).
     pub corner_radius: u8,
+    /// Static gradient or animated flare canvas background.
+    pub background_style: BackgroundStyle,
+    /// Flare tint used by the animated background.
+    pub animated_bg_color: [u8; 3],
+    /// When `false`, card/input outlines, hairlines, and dividers are hidden.
+    pub borders_enabled: bool,
 }
 
 impl Default for ThemeSettings {
@@ -144,6 +164,9 @@ impl Default for ThemeSettings {
             custom_border_rgb: None,
             custom_detail_rgb: None,
             corner_radius: 14,
+            background_style: BackgroundStyle::Static,
+            animated_bg_color: DEFAULT_ANIMATED_BG_COLOR,
+            borders_enabled: true,
         }
     }
 }
@@ -453,6 +476,9 @@ mod tests {
                 custom_border_rgb: Some([0xCB, 0xD5, 0xE1]),
                 custom_detail_rgb: Some([0x10, 0xB9, 0x81]),
                 corner_radius: 14,
+                background_style: BackgroundStyle::Static,
+                animated_bg_color: DEFAULT_ANIMATED_BG_COLOR,
+                borders_enabled: true,
             },
         }
     }

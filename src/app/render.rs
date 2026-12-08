@@ -105,7 +105,7 @@ impl eframe::App for ManagerApp {
             .show(ctx, |ui| {
                 // Subtle ambient accent glow across the top of the canvas
                 let full_rect = ui.max_rect().expand(pad as f32);
-                theme::paint_canvas_ambient(ui, full_rect);
+                theme::paint_canvas_background(ctx, ui, full_rect);
 
                 if self.show_settings {
                     crate::ui::settings_panel::render(ui, self, size_class);

@@ -485,7 +485,8 @@ fn bento_stat_tile(
             .max_rect(bottom_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    row_ui.set_clip_rect(rect);
+    let clip = ui.clip_rect().intersect(rect);
+    row_ui.set_clip_rect(clip);
     bottom_row(&mut row_ui);
 }
 
@@ -627,7 +628,8 @@ fn render_grid_card(
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            render_version_pill(ui, app, latest_tag.as_deref(), has_update);
+            let max_ver_w = (inner.width() - 112.0).clamp(84.0, theme::VERSION_PILL_MAX_W);
+            render_version_pill(ui, app, latest_tag.as_deref(), has_update, max_ver_w);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 render_status_pill(
                     ui,
@@ -854,7 +856,8 @@ fn render_list_row(
         };
         ui.vertical(|ui| {
             ui.set_width(info_w);
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.spacing_mut().interact_size.y = 22.0;
             ui.horizontal(|ui| {
                 ui.add(
                     egui::Label::new(
@@ -865,7 +868,8 @@ fn render_list_row(
                     .truncate(),
                 );
                 if !narrow {
-                    render_version_pill(ui, app, latest_tag.as_deref(), has_update);
+                    let max_ver_w = (info_w * 0.48).clamp(84.0, theme::VERSION_PILL_MAX_W);
+                    render_version_pill(ui, app, latest_tag.as_deref(), has_update, max_ver_w);
                 }
             });
             match source_text(app) {
@@ -1104,25 +1108,29 @@ fn render_github_repo_label(ui: &mut egui::Ui, app_id: &str, repo: &str, show_br
     };
 
     let row_resp = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            if show_branch_icon {
-                icons::widget(ui, Icon::GitBranch, 12.0, text_color);
-            }
-            let lbl = ui.add(
-                egui::Label::new(
-                    RichText::new(short)
-                        .font(fonts::regular(11.5))
-                        .color(text_color),
-                )
-                .truncate()
-                .sense(Sense::hover()),
-            );
-            if !state.popup_open {
-                lbl.on_hover_text(repo);
-            }
+        .scope(|ui| {
+            ui.spacing_mut().interact_size.y = 16.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if show_branch_icon {
+                    icons::widget(ui, Icon::GitBranch, 12.0, text_color);
+                }
+                let lbl = ui.add(
+                    egui::Label::new(
+                        RichText::new(short)
+                            .font(fonts::regular(11.5))
+                            .color(text_color),
+                    )
+                    .truncate()
+                    .sense(Sense::hover()),
+                );
+                if !state.popup_open {
+                    lbl.on_hover_text(repo);
+                }
+            })
+            .response
         })
-        .response;
+        .inner;
 
     let url_rect = row_resp.rect;
     let hovering_url = row_resp.contains_pointer();
@@ -1194,11 +1202,22 @@ fn render_github_repo_label(ui: &mut egui::Ui, app_id: &str, repo: &str, show_br
     ui.data_mut(|d| d.insert_temp(state_id, state));
 }
 
+fn truncate_tag(tag: &str, max_chars: usize) -> String {
+    if tag.chars().count() <= max_chars {
+        tag.to_string()
+    } else {
+        let mut s: String = tag.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
 fn render_version_pill(
     ui: &mut egui::Ui,
     app: &AppEntry,
     latest_tag: Option<&str>,
     has_update: bool,
+    max_width: f32,
 ) {
     let p = theme::current();
     if has_update {
@@ -1208,14 +1227,28 @@ fn render_version_pill(
             app.current_version.trim()
         };
         let next = latest_tag.unwrap_or("new");
-        theme::version_pill(ui, &format!("{cur} → {next}"), p.detail, p.detail_soft);
+        let full = format!("{cur} → {next}");
+        let shortened = cur.chars().count() > 12 || next.chars().count() > 12;
+        let display = if shortened {
+            format!("{} → {}", truncate_tag(cur, 10), truncate_tag(next, 10))
+        } else {
+            full.clone()
+        };
+        theme::version_pill_bounded(
+            ui,
+            &display,
+            shortened.then_some(full.as_str()),
+            p.detail,
+            p.detail_soft,
+            max_width,
+        );
     } else {
         let ver = if app.current_version.trim().is_empty() {
             "local"
         } else {
             app.current_version.trim()
         };
-        theme::version_pill(ui, ver, p.text_secondary, p.neutral_soft);
+        theme::version_pill_bounded(ui, ver, None, p.text_secondary, p.neutral_soft, max_width);
     }
 }
 

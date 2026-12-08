@@ -334,6 +334,9 @@ fn render_appearance_tab(ui: &mut egui::Ui, mgr: &mut ManagerApp) -> bool {
         }
     });
 
+    changed |= crate::ui::background_card::render(ui, mgr);
+    ui.add_space(theme::SPACE_LG);
+
     // ── Section 3: Granular Detail Personalization ───────────────────────
     ui.add_space(theme::SPACE_LG);
     ui.label(theme::section_heading("Detail Personalization"));
@@ -408,6 +411,18 @@ fn render_appearance_tab(ui: &mut egui::Ui, mgr: &mut ManagerApp) -> bool {
                     &mut mgr.settings_form.theme.custom_surface_rgb,
                     theme::surface(),
                 ) {
+                    changed = true;
+                }
+            },
+        );
+        theme::divider(ui);
+
+        theme::setting_row(
+            ui,
+            "Show borders & hairlines",
+            Some("Turn off outlines and dividers around cards, inputs, and menus."),
+            |ui| {
+                if theme::toggle(ui, &mut mgr.settings_form.theme.borders_enabled).changed() {
                     changed = true;
                 }
             },

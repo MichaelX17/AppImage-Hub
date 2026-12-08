@@ -1,4 +1,6 @@
+pub mod animated_bg;
 pub mod app_list;
+pub mod background_card;
 pub mod breakpoints;
 pub mod colorpick;
 pub mod confirm_dialog;

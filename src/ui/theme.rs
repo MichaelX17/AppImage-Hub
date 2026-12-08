@@ -6,7 +6,7 @@
 //! - Smooth micro-interaction hover transitions (`animate_bool_responsive`)
 //! - Dark & Light base themes with full custom detail-color personalization
 
-use crate::config::{ThemeMode, ThemeSettings};
+use crate::config::{BackgroundStyle, ThemeMode, ThemeSettings, DEFAULT_ANIMATED_BG_COLOR};
 use crate::ui::fonts;
 use crate::ui::icons::{self, Icon};
 use eframe::egui::{
@@ -59,6 +59,9 @@ pub fn curated_presets() -> Vec<ThemePreset> {
                 custom_border_rgb: None,
                 custom_detail_rgb: Some([0x81, 0x8C, 0xF8]),
                 corner_radius: 14,
+                background_style: BackgroundStyle::Static,
+                animated_bg_color: DEFAULT_ANIMATED_BG_COLOR,
+                borders_enabled: true,
             },
         },
         ThemePreset {
@@ -71,6 +74,9 @@ pub fn curated_presets() -> Vec<ThemePreset> {
                 custom_border_rgb: None,
                 custom_detail_rgb: Some([0xFF, 0x6B, 0x81]),
                 corner_radius: 14,
+                background_style: BackgroundStyle::Static,
+                animated_bg_color: DEFAULT_ANIMATED_BG_COLOR,
+                borders_enabled: true,
             },
         },
         ThemePreset {
@@ -83,6 +89,9 @@ pub fn curated_presets() -> Vec<ThemePreset> {
                 custom_border_rgb: None,
                 custom_detail_rgb: Some([0x34, 0xD3, 0x99]),
                 corner_radius: 14,
+                background_style: BackgroundStyle::Static,
+                animated_bg_color: DEFAULT_ANIMATED_BG_COLOR,
+                borders_enabled: true,
             },
         },
         ThemePreset {
@@ -95,6 +104,9 @@ pub fn curated_presets() -> Vec<ThemePreset> {
                 custom_border_rgb: None,
                 custom_detail_rgb: Some([0x63, 0x66, 0xF1]),
                 corner_radius: 14,
+                background_style: BackgroundStyle::Static,
+                animated_bg_color: DEFAULT_ANIMATED_BG_COLOR,
+                borders_enabled: true,
             },
         },
         ThemePreset {
@@ -107,6 +119,9 @@ pub fn curated_presets() -> Vec<ThemePreset> {
                 custom_border_rgb: Some([0xBA, 0xD4, 0xEA]),
                 custom_detail_rgb: Some([0x0E, 0xA5, 0xE9]),
                 corner_radius: 14,
+                background_style: BackgroundStyle::Static,
+                animated_bg_color: DEFAULT_ANIMATED_BG_COLOR,
+                borders_enabled: true,
             },
         },
         ThemePreset {
@@ -119,6 +134,9 @@ pub fn curated_presets() -> Vec<ThemePreset> {
                 custom_border_rgb: None,
                 custom_detail_rgb: Some([0xF4, 0x3F, 0x5E]),
                 corner_radius: 16,
+                background_style: BackgroundStyle::Static,
+                animated_bg_color: DEFAULT_ANIMATED_BG_COLOR,
+                borders_enabled: true,
             },
         },
     ]
@@ -158,6 +176,8 @@ pub struct Palette {
     pub radius_sm: u8,
     pub radius_md: u8,
     pub radius_lg: u8,
+    pub background_style: BackgroundStyle,
+    pub animated_bg_color: Color32,
 }
 
 impl Palette {
@@ -234,6 +254,12 @@ impl Palette {
                     (b, lighten(b, 0.14), b)
                 }
             }
+        };
+
+        let (border, border_hover, divider) = if settings.borders_enabled {
+            (border, border_hover, divider)
+        } else {
+            (surface, surface_hover, base_bg)
         };
 
         let specular = if light {
@@ -318,6 +344,12 @@ impl Palette {
             radius_sm,
             radius_md,
             radius_lg,
+            background_style: settings.background_style,
+            animated_bg_color: Color32::from_rgb(
+                settings.animated_bg_color[0],
+                settings.animated_bg_color[1],
+                settings.animated_bg_color[2],
+            ),
         }
     }
 }
@@ -510,6 +542,22 @@ pub fn apply(ctx: &egui::Context) {
 }
 
 // ─── Ambient Canvas Lighting & Elevated Surfaces ───────────────────────────
+
+/// Paints the full-page canvas background (static ambient or animated flares).
+pub fn paint_canvas_background(ctx: &egui::Context, ui: &egui::Ui, rect: Rect) {
+    let p = current();
+    match p.background_style {
+        BackgroundStyle::Static => paint_canvas_ambient(ui, rect),
+        BackgroundStyle::Animated => crate::ui::animated_bg::paint_animated_background(
+            ctx,
+            ui.painter(),
+            rect,
+            p.bg,
+            p.animated_bg_color,
+            !p.light,
+        ),
+    }
+}
 
 /// Paints a hardware-interpolated, butter-smooth whisper-soft ambient tint at the
 /// top edge of the canvas (zero banding).
@@ -1040,13 +1088,41 @@ pub fn keycap(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-/// Compact monospace version pill (`v2.4.0`).
+/// Default maximum width for a monospace version pill so long build/commit tags never break cards.
+pub const VERSION_PILL_MAX_W: f32 = 165.0;
+
+/// Compact monospace version pill (`v2.4.0`), capped at [`VERSION_PILL_MAX_W`].
 pub fn version_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
-    let galley = ui
+    version_pill_bounded(ui, text, None, fg, bg, VERSION_PILL_MAX_W);
+}
+
+/// Compact monospace version pill with an explicit maximum width.
+/// Truncates with `…` when wider than `max_width` and shows the full text on hover.
+pub fn version_pill_bounded(
+    ui: &mut egui::Ui,
+    text: &str,
+    full_tooltip: Option<&str>,
+    fg: Color32,
+    bg: Color32,
+    max_width: f32,
+) {
+    let max_width = max_width.max(38.0);
+    let max_text_w = (max_width - 14.0).max(24.0);
+    let full_galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), fonts::mono(10.5), fg);
-    let desired = vec2(galley.size().x + 14.0, 22.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let (galley, truncated) = if full_galley.size().x <= max_text_w {
+        (full_galley, false)
+    } else {
+        let mut job = egui::text::LayoutJob::single_section(
+            text.to_owned(),
+            egui::TextFormat::simple(fonts::mono(10.5), fg),
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+        (ui.painter().layout_job(job), true)
+    };
+    let desired = vec2((galley.size().x + 14.0).min(max_width), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(RADIUS_PILL), bg);
     ui.painter().galley(
@@ -1057,6 +1133,11 @@ pub fn version_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         galley,
         fg,
     );
+    if let Some(tip) = full_tooltip {
+        resp.on_hover_text(tip);
+    } else if truncated {
+        resp.on_hover_text(text);
+    }
 }
 
 /// Refined status pill with a soft status dot + Medium label.
@@ -1396,6 +1477,9 @@ mod tests {
             custom_border_rgb: Some([0xFF, 0xAA, 0x00]),
             custom_detail_rgb: Some([0x38, 0xBD, 0xF8]),
             corner_radius: 16,
+            background_style: BackgroundStyle::Static,
+            animated_bg_color: DEFAULT_ANIMATED_BG_COLOR,
+            borders_enabled: true,
         };
         let p = Palette::from_settings(&settings);
         assert_eq!(p.accent, Color32::from_rgb(0x10, 0xB9, 0x81));

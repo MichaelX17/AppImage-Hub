@@ -234,10 +234,15 @@ pub fn render(ctx: &egui::Context, mgr: &mut ManagerApp) {
                                         );
 
                                         if let Some(sc) = item.shortcut {
+                                            let (pill_bg, pill_fg) = if is_sel {
+                                                (p.accent, p.on_accent)
+                                            } else {
+                                                (p.surface_raised, p.text_secondary)
+                                            };
                                             let g = ui.painter().layout_no_wrap(
                                                 sc.to_owned(),
                                                 fonts::mono(10.0),
-                                                p.text_muted,
+                                                pill_fg,
                                             );
                                             let pill = Rect::from_center_size(
                                                 pos2(
@@ -249,7 +254,7 @@ pub fn render(ctx: &egui::Context, mgr: &mut ManagerApp) {
                                             ui.painter().rect_filled(
                                                 pill,
                                                 CornerRadius::same(5),
-                                                p.neutral_soft,
+                                                pill_bg,
                                             );
                                             ui.painter().galley(
                                                 pos2(
@@ -257,7 +262,7 @@ pub fn render(ctx: &egui::Context, mgr: &mut ManagerApp) {
                                                     pill.center().y - g.size().y / 2.0,
                                                 ),
                                                 g,
-                                                p.text_muted,
+                                                pill_fg,
                                             );
                                         }
 
