@@ -2,6 +2,11 @@
 /*
 !/.gitignore
 !/.github/
+!/.agents/
+!/.geminiignore
+!/AGENTS.md
+!/GEMINI.md
+!/docs/
 !/assets/
 !/packaging/
 !/scripts/
