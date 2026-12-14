@@ -1,79 +1,74 @@
 # Publishing a Release (GitHub Actions)
 
-This guide documents the exact workflow for bumping the AppImage Hub version, committing to `production`, and pushing a release tag to trigger GitHub Actions.
+This guide documents the one-command and step-by-step workflows for bumping the AppImage Hub version, generating clean emoji-free release notes, pushing to `production`, and triggering the GitHub Actions release pipeline.
 
 ---
 
 ## 1. Prerequisites & Branch Rules
 
 - **Release branch:** `production`
-- **Tag format:** `v<X.Y.Z>` (e.g., `v0.3.1`) — pushing any tag matching `v*` triggers `.github/workflows/release.yml`.
+- **Tag format:** `v<X.Y.Z>` (e.g., `v0.3.3`) — pushing any tag matching `v*` triggers `.github/workflows/release.yml`.
 - **Permissions:** `.github/workflows/release.yml` uses the built-in `GITHUB_TOKEN` with `contents: write` — no extra signing secrets are required.
-- **Tag / Version parity:** The workflow verifies that the pushed tag (`v<X.Y.Z>`) matches `version` in `Cargo.toml` before building.
+- **Release notes policy:** `RELEASE.md` and `CHANGELOG.md` use clean, modern Markdown with **no emojis** (enforced by `release-tool.mjs verify --check-notes` and CI).
 
 ---
 
-## 2. Bump the Version
+## 2. One-Command Release (AI & Human Workflow)
 
-1. Check the current branch, latest tag, and working tree:
+When asked to *"Push this and create a new release"*, run:
+
+1. Preview the computed next version and generated `RELEASE.md` (no files modified):
    ```bash
-   git status
-   git branch -vv
-   git tag -l --sort=-v:refname
+   node scripts/release/release-tool.mjs publish patch --summary "Concise summary of this release." --dry-run
+   ```
+   *(Replace `patch` with `minor`, `major`, or an explicit `X.Y.Z` when needed.)*
+
+2. Execute the full release (bumps all 5 version files, generates zero-emoji `RELEASE.md` + `CHANGELOG.md`, runs `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`, commits to `production`, creates annotated tag `v<X.Y.Z>`, and pushes both to `origin`):
+   ```bash
+   node scripts/release/release-tool.mjs publish patch --summary "Concise summary of this release."
    ```
 
-2. Bump the SemVer across `Cargo.toml`, `Cargo.lock`, `packaging/io.github.michaelx17.AppImageHub.desktop`, `packaging/.appimage-hub.json`, and `packaging/io.github.michaelx17.AppImageHub.metainfo.xml`:
-   ```bash
-   node scripts/release/release-tool.mjs bump <X.Y.Z>
-   node scripts/release/release-tool.mjs verify --tag v<X.Y.Z>
-   ```
-
-3. *(Optional)* Update `RELEASE.md` with highlights for `v<X.Y.Z>`. If `RELEASE.md` mentions `v<X.Y.Z>`, the workflow uses it as the release body and automatically fills in the built SHA-256 hash; otherwise GitHub generates release notes automatically and appends the download/checksum table.
+> **Note for AI assistants:** If `git push` fails because Git Credential Manager requires interactive sign-in, stop after commit/tag (or run `prepare` first) and ask the user to run `git push origin production v<X.Y.Z>` in their terminal.
 
 ---
 
-## 3. Run Verification Checks
+## 3. Step-by-Step Subcommands
 
-Run formatting, lint, and full test checks locally:
-```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-```
+All subcommands live in `scripts/release/release-tool.mjs` (zero external dependencies):
 
----
-
-## 4. Commit, Tag, and Push to `production`
-
-1. Stage and commit all changes on `production`:
-   ```bash
-   git add -A
-   git commit -m "chore: release v<X.Y.Z>"
-   ```
-   *(If git author identity is not configured globally on the machine, pass `-c user.name=MichaelX17 -c user.email=mfpersonal777@gmail.com` before `commit`.)*
-
-2. Create the release tag:
-   ```bash
-   git tag v<X.Y.Z>
-   ```
-
-3. Push both `production` and the tag to `origin`:
-   ```bash
-   git push origin production v<X.Y.Z>
-   ```
-   > **Note for AI assistants:** If `git push` hangs or fails with `unable to get password from user` because Git Credential Manager requires interactive sign-in, stop and ask the user to run `git push origin production v<X.Y.Z>` in their own terminal.
+- **Compute next version:**
+  ```bash
+  node scripts/release/release-tool.mjs next patch --json
+  ```
+- **Bump version across all 5 files (`Cargo.toml`, `Cargo.lock`, `.desktop`, `.appimage-hub.json`, `metainfo.xml`):**
+  ```bash
+  node scripts/release/release-tool.mjs bump patch
+  ```
+- **Generate clean zero-emoji `RELEASE.md` + `CHANGELOG.md` from git commits:**
+  ```bash
+  node scripts/release/release-tool.mjs notes --summary "Concise summary of changes."
+  ```
+- **Prepare and verify locally without committing or pushing:**
+  ```bash
+  node scripts/release/release-tool.mjs prepare patch --summary "Concise summary of changes."
+  ```
+- **Verify version parity and emoji-free notes:**
+  ```bash
+  node scripts/release/release-tool.mjs verify --tag v<X.Y.Z> --check-notes
+  ```
 
 ---
 
-## 5. GitHub Actions Output & Publishing
+## 4. GitHub Actions Pipeline (`.github/workflows/release.yml`)
 
-Pushing `v<X.Y.Z>` automatically runs `.github/workflows/release.yml`:
+Pushing `v<X.Y.Z>` automatically runs:
 1. **`build-linux`** (`ubuntu-22.04`):
-   - Verifies that `v<X.Y.Z>` matches `Cargo.toml`.
-   - Runs `cargo clippy --all-targets -- -D warnings` and `cargo test --all-targets`.
-   - Builds `AppImage-Hub-<X.Y.Z>-x86_64.AppImage` via `packaging/build-appimage.sh`.
-   - Generates `AppImage-Hub-<X.Y.Z>-x86_64.AppImage.sha256`.
+   - Validates 5-file SemVer parity against the pushed tag.
+   - Runs `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo test --all-targets`.
+   - Builds `AppImage-Hub-<X.Y.Z>-x86_64.AppImage` via `packaging/build-appimage.sh` and generates `.sha256`.
 2. **`publish-release`**:
-   - Creates (or updates) and **publishes** the GitHub Release for `v<X.Y.Z>` with both the `.AppImage` and `.AppImage.sha256` assets attached.
+   - Verifies `RELEASE.md` matches `v<X.Y.Z>` and contains zero emojis.
+   - Replaces `*(Generated on release build)*` with the built SHA-256 hash.
+   - Creates or updates and publishes the GitHub Release with both `.AppImage` and `.AppImage.sha256` attached.
 
-You can also trigger `.github/workflows/release.yml` manually from **Actions → Release → Run workflow** (`workflow_dispatch`, with an optional `draft` toggle).
+You can also trigger `.github/workflows/release.yml` manually from **Actions -> Release -> Run workflow** (`workflow_dispatch`, with an optional `draft` toggle).
