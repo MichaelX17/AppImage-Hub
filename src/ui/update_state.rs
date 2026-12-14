@@ -137,6 +137,96 @@ fn apply_notification_dismiss(
     }
 }
 
+/// Renders a single compact notification card inside a `Layout::bottom_up` sidebar container.
+///
+/// Important: because the caller uses `Layout::bottom_up`, we must NOT switch to
+/// `Layout::top_down` inside the `Frame` — doing so causes egui to place the top-down
+/// child at `max_rect.min.y` (top of the remaining sidebar space) while the frame's own
+/// bottom-up `min_rect` starts at `max_rect.max.y`, stretching the card across the entire
+/// remaining height of the sidebar and overflowing the panel. Instead, we emit the
+/// wrapped body first (bottom) and the header row second (top) in bottom-up order.
+fn render_sidebar_notification_card(
+    ui: &mut egui::Ui,
+    text: &str,
+    is_warning: bool,
+    opacity: f32,
+) -> (egui::Response, bool) {
+    let p = theme::current();
+    let accent_col = if is_warning { p.warning } else { p.accent };
+    let fill = if is_warning {
+        theme::lerp_color(p.surface, p.warning, 0.08)
+    } else {
+        p.surface
+    };
+    let stroke_col = if is_warning {
+        theme::lerp_color(p.border, p.warning, 0.45)
+    } else {
+        p.border
+    };
+    let mut dismissed = false;
+
+    let frame_resp = ui.scope(|ui| {
+        ui.multiply_opacity(opacity);
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, stroke_col))
+            .corner_radius(CornerRadius::same(p.radius_md.max(8)))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                // Use the post-frame available width so inner_margin + stroke never push
+                // the SidePanel wider than its exact_width (which would shift CentralPanel).
+                let inner_w = ui.available_width().max(80.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 4.0;
+
+                // Bottom row first (multi-line label wraps top-to-bottom within its own galley).
+                ui.add(
+                    egui::Label::new(RichText::new(text).font(fonts::regular(11.5)).color(
+                        if is_warning {
+                            p.warning
+                        } else {
+                            p.text_primary
+                        },
+                    ))
+                    .wrap(),
+                );
+
+                // Top row second (sits directly above the body in bottom-up layout).
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    icons::widget(
+                        ui,
+                        if is_warning {
+                            Icon::AlertTriangle
+                        } else {
+                            Icon::Info
+                        },
+                        13.5,
+                        accent_col,
+                    );
+                    ui.label(
+                        RichText::new(if is_warning { "Notice" } else { "Status" })
+                            .font(fonts::medium(11.0))
+                            .color(if is_warning {
+                                p.warning
+                            } else {
+                                p.text_secondary
+                            }),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::icon_button(ui, Icon::Close, 20.0, false, "Dismiss").clicked() {
+                            dismissed = true;
+                        }
+                    });
+                });
+            })
+            .response
+    });
+
+    (frame_resp.inner, dismissed)
+}
+
 /// Renders active in-app notifications docked inside the left sidebar,
 /// directly above the Settings button.
 pub fn render_sidebar_notifications(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
@@ -146,76 +236,17 @@ pub fn render_sidebar_notifications(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
         return;
     }
 
-    let card_w = ui.available_width().max(120.0);
     let mut dismiss_kind: Option<u8> = None;
 
     for (kind, text, is_warning, opacity) in messages.iter().rev() {
-        let p = theme::current();
-        let accent_col = if *is_warning { p.warning } else { p.accent };
-        let fill = if *is_warning {
-            theme::lerp_color(p.surface, p.warning, 0.08)
-        } else {
-            p.surface
-        };
-        let stroke_col = if *is_warning {
-            theme::lerp_color(p.border, p.warning, 0.45)
-        } else {
-            p.border
-        };
-
-        ui.scope(|ui| {
-            ui.multiply_opacity(*opacity);
-            egui::Frame::new()
-                .fill(fill)
-                .stroke(Stroke::new(1.0_f32, stroke_col))
-                .corner_radius(CornerRadius::same(p.radius_md.max(8)))
-                .inner_margin(Margin::symmetric(10, 9))
-                .show(ui, |ui| {
-                    ui.set_width((card_w - 20.0).max(100.0));
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            icons::widget(
-                                ui,
-                                if *is_warning {
-                                    Icon::AlertTriangle
-                                } else {
-                                    Icon::Info
-                                },
-                                13.5,
-                                accent_col,
-                            );
-                            ui.label(
-                                RichText::new(if *is_warning { "Notice" } else { "Status" })
-                                    .font(fonts::medium(11.0))
-                                    .color(if *is_warning {
-                                        p.warning
-                                    } else {
-                                        p.text_secondary
-                                    }),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if theme::icon_button(ui, Icon::Close, 20.0, false, "Dismiss")
-                                    .clicked()
-                                {
-                                    dismiss_kind = Some(*kind);
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(RichText::new(text).font(fonts::regular(11.5)).color(
-                                if *is_warning {
-                                    p.warning
-                                } else {
-                                    p.text_primary
-                                },
-                            ))
-                            .wrap(),
-                        );
-                    });
-                });
-        });
+        // Guard against overflowing into the navigation links on very short viewports.
+        if ui.available_height() < 48.0 {
+            break;
+        }
+        let (_, dismissed) = render_sidebar_notification_card(ui, text, *is_warning, *opacity);
+        if dismissed {
+            dismiss_kind = Some(*kind);
+        }
         ui.add_space(6.0);
     }
 
@@ -662,5 +693,115 @@ mod tests {
         assert_eq!(percent_text(-1.0), 0);
         assert_eq!(percent_text(1.5), 100);
         assert_eq!(sanitize_fraction(0.42), 0.42);
+    }
+
+    #[test]
+    fn sidebar_notification_card_stays_compact_and_does_not_shift_layout() {
+        let run_layout = |show_notifications: bool| {
+            let ctx = egui::Context::default();
+            fonts::install(&ctx);
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
+                ..Default::default()
+            };
+
+            let mut card_rect = Rect::NOTHING;
+            let mut second_card_rect = Rect::NOTHING;
+            let mut sidebar_rect = Rect::NOTHING;
+            let mut central_rect = Rect::NOTHING;
+
+            let _ = ctx.run(raw_input, |ctx| {
+                let side_resp = egui::SidePanel::left("test_nav_sidebar")
+                    .resizable(false)
+                    .exact_width(232.0)
+                    .frame(
+                        egui::Frame::NONE
+                            .stroke(Stroke::new(1.0_f32, theme::divider_color()))
+                            .inner_margin(Margin::symmetric(14, 18)),
+                    )
+                    .show(ctx, |ui| {
+                        // Simulate top navigation section (~240px)
+                        ui.allocate_space(vec2(ui.available_width(), 240.0));
+
+                        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                            ui.label("Checked just now");
+                            ui.add_space(6.0);
+                            ui.label("Settings");
+                            ui.add_space(6.0);
+                            theme::divider(ui);
+                            ui.add_space(6.0);
+
+                            if show_notifications {
+                                let (resp, _) = render_sidebar_notification_card(
+                                    ui,
+                                    "Found 1 existing app(s)",
+                                    false,
+                                    1.0,
+                                );
+                                card_rect = resp.rect;
+                                ui.add_space(6.0);
+
+                                let (resp2, _) = render_sidebar_notification_card(
+                                    ui,
+                                    "Could not save /home/user/very-long-unbroken-directory-path-segment/config.toml",
+                                    true,
+                                    1.0,
+                                );
+                                second_card_rect = resp2.rect;
+                            }
+                        });
+                    });
+                sidebar_rect = side_resp.response.rect;
+
+                let central_resp = egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.label("Main content");
+                });
+                central_rect = central_resp.response.rect;
+            });
+
+            (card_rect, second_card_rect, sidebar_rect, central_rect)
+        };
+
+        let (_, _, baseline_sidebar, baseline_central) = run_layout(false);
+        let (card_rect, second_card_rect, sidebar_rect, central_rect) = run_layout(true);
+
+        assert!(
+            card_rect.height() < 100.0,
+            "status notification card should stay compact, got height {}",
+            card_rect.height()
+        );
+        assert!(
+            card_rect.height() > 30.0,
+            "status notification card should have non-zero height, got {}",
+            card_rect.height()
+        );
+        assert!(
+            second_card_rect.height() < 160.0,
+            "wrapped notice card should stay compact, got height {}",
+            second_card_rect.height()
+        );
+        assert!(
+            second_card_rect.bottom() <= card_rect.top(),
+            "stacked notification cards should not overlap: second bottom {} vs first top {}",
+            second_card_rect.bottom(),
+            card_rect.top()
+        );
+        assert!(
+            (sidebar_rect.width() - baseline_sidebar.width()).abs() < 0.01,
+            "notifications must not widen sidebar: baseline {}, with notifications {}",
+            baseline_sidebar.width(),
+            sidebar_rect.width()
+        );
+        assert!(
+            (central_rect.left() - baseline_central.left()).abs() < 0.01,
+            "notifications must not shift central panel: baseline {}, with notifications {}",
+            baseline_central.left(),
+            central_rect.left()
+        );
+        assert!(
+            sidebar_rect.height() <= 800.5,
+            "sidebar should not overflow viewport height, got {}",
+            sidebar_rect.height()
+        );
     }
 }

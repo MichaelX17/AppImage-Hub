@@ -408,6 +408,7 @@ pub(crate) fn spawn_backend(
                         menu_entry,
                         mime_types,
                         exec_arg,
+                        args,
                         cancel,
                     } => {
                         let config = config.clone();
@@ -451,6 +452,7 @@ pub(crate) fn spawn_backend(
                                     menu_entry,
                                     mime_types,
                                     exec_arg,
+                                    args,
                                     cancel,
                                 )
                                 .await;

@@ -205,3 +205,90 @@ fn storage_containment_rejects_root_and_siblings() {
     ));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn export_list_round_trip_is_portable_and_atomic() {
+    let dir = temp_dir("export-list");
+    let backup = dir.join("appimage-hub-apps.json");
+
+    let gh_app = AppEntry {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+        display_name: "Obsidian".into(),
+        source: AppSource::GithubOnly {
+            github_repo: "obsidianmd/obsidian-releases".into(),
+        },
+        local_path: dir.join("obsidian").join("obsidian.appimage"),
+        current_version: "v1.7.7".into(),
+        args: vec!["--no-sandbox".into()],
+        icon_path: Some(dir.join("obsidian").join("icon.png")),
+        generic_name: Some("Knowledge Base".into()),
+        comment: None,
+        categories: Some("Office;".into()),
+        startup_notify: true,
+        startup_wm_class: Some("obsidian".into()),
+        startup_wm_class_auto: Some(false),
+        asset_preference: Some("x86_64.AppImage".into()),
+        added_at: Some(1_700_000_000),
+        commit_hash: Some("abcdef123456".into()),
+        file_fingerprint: None,
+        desktop_shortcut: true,
+        menu_entry: true,
+        mime_types: Some("x-scheme-handler/obsidian;".into()),
+        exec_arg: Some("%u".into()),
+    };
+    let local_app = AppEntry {
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
+        display_name: "Custom Tool".into(),
+        source: AppSource::LocalOnly,
+        local_path: dir.join("custom").join("custom.appimage"),
+        current_version: String::new(),
+        args: vec![],
+        icon_path: None,
+        generic_name: None,
+        comment: None,
+        categories: None,
+        startup_notify: true,
+        startup_wm_class: None,
+        startup_wm_class_auto: Some(true),
+        asset_preference: None,
+        added_at: None,
+        commit_hash: None,
+        file_fingerprint: None,
+        desktop_shortcut: false,
+        menu_entry: true,
+        mime_types: None,
+        exec_arg: None,
+    };
+
+    let exported = appimage_hub::export_list::AppListExport::from_entries(&[gh_app, local_app]);
+    exported.write_to_path(&backup).unwrap();
+
+    let raw = std::fs::read_to_string(&backup).unwrap();
+    assert!(!raw.contains(&dir.display().to_string()));
+    assert!(!raw.contains("abcdef123456"));
+
+    let loaded = appimage_hub::export_list::AppListExport::read_from_path(&backup).unwrap();
+    let plan = appimage_hub::export_list::plan_import(&loaded, &[]);
+    assert_eq!(plan.to_install.len(), 1);
+    assert_eq!(plan.to_install[0].display_name, "Obsidian");
+    assert_eq!(plan.to_install[0].args, vec!["--no-sandbox"]);
+    assert_eq!(plan.local_only_manual, vec!["Custom Tool"]);
+    assert!(plan.already_installed.is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn export_list_rejects_future_schema_version() {
+    let dir = temp_dir("export-schema");
+    let backup = dir.join("future.json");
+    std::fs::write(
+        &backup,
+        r#"{"schema": 999, "exported_at_unix": 0, "app_version": "9.0.0", "apps": []}"#,
+    )
+    .unwrap();
+
+    let err = appimage_hub::export_list::AppListExport::read_from_path(&backup).unwrap_err();
+    assert!(format!("{err:#}").contains("unsupported apps list schema"));
+    let _ = std::fs::remove_dir_all(dir);
+}

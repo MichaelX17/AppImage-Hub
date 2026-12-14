@@ -735,6 +735,60 @@ fn render_storage_tab(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
                 .font(fonts::regular(12.0)),
         );
     });
+
+    ui.add_space(theme::SPACE_LG);
+    ui.label(theme::section_heading("Library Backup & Restore"));
+    ui.add_space(theme::SPACE_SM);
+    theme::settings_card(ui, |ui| {
+        theme::setting_row(
+            ui,
+            "Export apps list",
+            Some(
+                "Save a portable JSON backup of your apps, launch arguments, and shortcuts for OS reinstalls.",
+            ),
+            |ui| {
+                if theme::pill_action(
+                    ui,
+                    Some(Icon::ArrowUpRight),
+                    "Export List...",
+                    ButtonTone::Secondary,
+                    32.0,
+                )
+                .clicked()
+                {
+                    mgr.export_apps_list();
+                }
+            },
+        );
+        theme::divider(ui);
+        theme::setting_row(
+            ui,
+            "Import apps list",
+            Some(
+                "Restore a backup JSON. Missing GitHub-backed apps are downloaded automatically; existing apps are skipped.",
+            ),
+            |ui| {
+                if theme::pill_action(
+                    ui,
+                    Some(Icon::Download),
+                    "Import List...",
+                    ButtonTone::Primary,
+                    32.0,
+                )
+                .clicked()
+                {
+                    mgr.import_apps_list();
+                }
+            },
+        );
+        ui.add_space(theme::SPACE_XS);
+        ui.label(
+            theme::muted_label(
+                "Backups never include your GitHub token or machine-specific file paths.",
+            )
+            .font(fonts::regular(11.5)),
+        );
+    });
 }
 
 fn render_updates_tab(ui: &mut egui::Ui, mgr: &mut ManagerApp) {

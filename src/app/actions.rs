@@ -32,6 +32,7 @@ impl ManagerApp {
         menu_entry: bool,
         mime_types: Option<String>,
         exec_arg: Option<String>,
+        args: Vec<String>,
     ) {
         let op_id = Uuid::new_v4().to_string();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -64,6 +65,7 @@ impl ManagerApp {
                     menu_entry,
                     mime_types: mime_types.clone(),
                     exec_arg: exec_arg.clone(),
+                    args: args.clone(),
                 }),
             },
         );
@@ -79,6 +81,7 @@ impl ManagerApp {
             menu_entry,
             mime_types,
             exec_arg,
+            args,
             cancel,
         }) {
             // Never leave a progress row for a command that was not queued.
@@ -383,6 +386,7 @@ impl ManagerApp {
                     menu_entry,
                     mime_types,
                     exec_arg,
+                    args,
                 } => self.start_install_from_repo(
                     github_repo,
                     display_name,
@@ -393,6 +397,7 @@ impl ManagerApp {
                     menu_entry,
                     mime_types,
                     exec_arg,
+                    args,
                 ),
                 RetryAction::DownloadAndReplace {
                     app_id,
@@ -1702,6 +1707,7 @@ impl ManagerApp {
                     menu_entry,
                     mime_types,
                     exec_arg,
+                    args,
                 );
             }
         }

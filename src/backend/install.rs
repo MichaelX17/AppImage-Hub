@@ -18,6 +18,7 @@ pub(super) async fn run_install_from_repo(
     menu_entry: bool,
     mime_types: Option<String>,
     exec_arg: Option<String>,
+    args: Vec<String>,
     cancel: Arc<AtomicBool>,
 ) {
     let label = if display_name.trim().is_empty() {
@@ -155,7 +156,7 @@ pub(super) async fn run_install_from_repo(
                                 source: AppSource::GithubOnly { github_repo },
                                 local_path: target,
                                 current_version: info.tag,
-                                args: vec![],
+                                args,
                                 icon_path: extracted_icon,
                                 asset_preference: asset_name,
                                 added_at: Some(now_unix()),

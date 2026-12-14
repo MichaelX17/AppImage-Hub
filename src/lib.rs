@@ -11,6 +11,7 @@ pub mod backend;
 pub mod config;
 pub mod desktop_entry;
 pub mod downloader;
+pub mod export_list;
 pub mod fsutil;
 pub mod github;
 pub mod launcher;

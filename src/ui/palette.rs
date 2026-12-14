@@ -43,6 +43,8 @@ enum PaletteAction {
     ToggleTheme,
     ToggleView,
     OpenSettings,
+    ExportAppsList,
+    ImportAppsList,
     Filter(NavFilter),
 }
 
@@ -360,6 +362,20 @@ fn build_items(mgr: &ManagerApp) -> Vec<PaletteItem> {
         action: PaletteAction::OpenSettings,
     });
     items.push(PaletteItem {
+        icon: Icon::ArrowUpRight,
+        title: "Export Apps List".into(),
+        subtitle: "Save a portable JSON backup of your managed apps".into(),
+        shortcut: None,
+        action: PaletteAction::ExportAppsList,
+    });
+    items.push(PaletteItem {
+        icon: Icon::Download,
+        title: "Import Apps List".into(),
+        subtitle: "Restore apps from a JSON backup and reinstall from GitHub".into(),
+        shortcut: None,
+        action: PaletteAction::ImportAppsList,
+    });
+    items.push(PaletteItem {
         icon: Icon::Updates,
         title: "Show Updates Only".into(),
         subtitle: "Filter library to apps with pending updates".into(),
@@ -396,6 +412,8 @@ fn execute_action(ctx: &egui::Context, mgr: &mut ManagerApp, action: PaletteActi
             };
         }
         PaletteAction::OpenSettings => mgr.open_settings(ctx),
+        PaletteAction::ExportAppsList => mgr.export_apps_list(),
+        PaletteAction::ImportAppsList => mgr.import_apps_list(),
         PaletteAction::Filter(f) => {
             if mgr.show_settings {
                 mgr.close_settings(ctx);

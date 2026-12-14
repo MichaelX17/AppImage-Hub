@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod actions;
 mod events;
+mod export;
 mod first_run;
 mod render;
 mod snapshot;
@@ -79,6 +80,7 @@ pub enum BackendCommand {
         menu_entry: bool,
         mime_types: Option<String>,
         exec_arg: Option<String>,
+        args: Vec<String>,
         cancel: Arc<AtomicBool>,
     },
     FetchRepoAssets {
@@ -316,6 +318,7 @@ pub enum RetryAction {
         menu_entry: bool,
         mime_types: Option<String>,
         exec_arg: Option<String>,
+        args: Vec<String>,
     },
     DownloadAndReplace {
         app_id: String,
