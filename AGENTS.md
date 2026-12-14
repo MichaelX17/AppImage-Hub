@@ -6,6 +6,7 @@ Start every task in this order (3-layer low-token workflow):
 3. **Layer 3 (On-demand Skills):** Load `.agents/skills/{backend,design,structure,debug}/SKILL.md` and run their zero-dependency verification scripts when working in that domain.
 
 ## Essential Commands
+- Sync check (cross-chat changes): `node scripts/dev/sync-check.mjs` (or `--fetch` / `--mark`)
 - Format: `cargo fmt --check`
 - Lint: `cargo clippy --all-targets --all-features -- -D warnings`
 - Test: `cargo test --all-targets`

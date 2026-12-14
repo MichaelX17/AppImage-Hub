@@ -27,7 +27,7 @@ File-based persistence only (TOML config + JSON sidecars; no SQL database).
 - Move superseded or obsolete files into `.trash_backup/YYYYMMDD-HHMMSS/` (ignored by `.gitignore`) so recovery is immediate.
 
 ## 3. Token-Efficiency Rules
-1. **Orient first:** Read `docs/STATUS.md` and `docs/ARCHITECTURE_MAP.md` before scanning `src/`.
+1. **Sync & orient first:** Run `node scripts/dev/sync-check.mjs` (add `--fetch` before pushing/releasing) to catch commits, pushes, or edits made in other chats, then read `docs/STATUS.md` and `docs/ARCHITECTURE_MAP.md` before scanning `src/`.
 2. **Stay out of noise:** Never read `Cargo.lock`, `target/`, `dist/`, or `.trash_backup/`.
 3. **Ranged reads on large files:** Files >500 LOC (`app_list.rs`, `actions.rs`, `theme.rs`, `side_panel.rs`, `settings_panel.rs`, `appimage.rs`, `desktop_entry.rs`) must be searched/outlined first and read in targeted ranges.
 4. **Delegate broad surveys:** Use read-only subagents for multi-file codebase audits so the main chat stays compact.

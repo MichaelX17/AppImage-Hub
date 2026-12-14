@@ -11,7 +11,7 @@ This repository uses a **3-layer low-token AI engineering harness** designed to 
 3. **Layer 3 — On-Demand Skills (`.agents/skills/{backend,design,structure,debug}/`):** Loaded only when working in that domain, each paired with a zero-dependency Python 3 or Node.js verification script.
 
 ## Standard Session Loop
-1. **Orient (low token):** Read `docs/STATUS.md` and `docs/ARCHITECTURE_MAP.md`. Do not scan `src/` blindly or read `Cargo.lock`/`target/`.
+1. **Sync & Orient (low token):** Run `node scripts/dev/sync-check.mjs` (with `--fetch` if other sessions may have pushed) to detect commits, working-tree edits, and doc drift made in other chats. Read `docs/STATUS.md` and `docs/ARCHITECTURE_MAP.md` before scanning `src/`. Run `node scripts/dev/sync-check.mjs --mark` after catching up to advance the local checkpoint.
 2. **Load domain skill (if applicable):**
    - Backend / storage / crypto / desktop integration → `.agents/skills/backend/SKILL.md`
    - UI / theme / responsive layout → `.agents/skills/design/SKILL.md`

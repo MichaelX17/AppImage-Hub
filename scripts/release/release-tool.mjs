@@ -754,6 +754,21 @@ function cmdPublish(positionals, flags) {
     );
   }
 
+  // Catch remote pushes made from other chats/machines before tagging or pushing.
+  runGit(["fetch", "origin", "--tags", "--quiet"], { allowFailure: true });
+  const counts = runGit(
+    ["rev-list", "--left-right", "--count", `origin/${targetBranch}...HEAD`],
+    { allowFailure: true }
+  );
+  if (counts) {
+    const [behind] = counts.trim().split(/\s+/).map(Number);
+    if (behind > 0) {
+      die(
+        `Local '${targetBranch}' is ${behind} commit(s) behind 'origin/${targetBranch}'. Pull or rebase changes from other sessions before releasing.`
+      );
+    }
+  }
+
   const { version } = resolveTargetVersion(positionals[0]);
   const tag = `v${version}`;
   const existingTags = listReleaseTags();
