@@ -1140,13 +1140,26 @@ pub fn version_pill_bounded(
     }
 }
 
+/// Uniform width for status pills so every app card and list row aligns cleanly
+/// regardless of label length ("Local", "Modified", "Up to date", "Update ready").
+pub const STATUS_PILL_WIDTH: f32 = 106.0;
+pub const STATUS_PILL_HEIGHT: f32 = 22.0;
+
 /// Refined status pill with a soft status dot + Medium label.
+/// Uses a uniform width (`STATUS_PILL_WIDTH`) with centered dot + label so every
+/// app card and list row aligns consistently.
 pub fn status_pill(ui: &mut egui::Ui, text: &str, kind: BadgeKind) -> egui::Response {
     let (fg, bg) = badge_colors(kind);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), fonts::medium(11.0), fg);
-    let desired = vec2(galley.size().x + 24.0, 22.0);
+    let dot_r = 2.8_f32;
+    let dot_gap = 4.5_f32;
+    let content_w = dot_r * 2.0 + dot_gap + galley.size().x;
+    let desired = vec2(
+        (content_w + 16.0).max(STATUS_PILL_WIDTH),
+        STATUS_PILL_HEIGHT,
+    );
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let cr = CornerRadius::same(RADIUS_PILL);
     ui.painter().rect_filled(rect, cr, bg);
@@ -1156,11 +1169,12 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, kind: BadgeKind) -> egui::Resp
         Stroke::new(1.0_f32, with_alpha(fg, 36)),
         StrokeKind::Inside,
     );
+    let start_x = rect.center().x - content_w / 2.0;
     ui.painter()
-        .circle_filled(pos2(rect.left() + 10.0, rect.center().y), 2.8, fg);
+        .circle_filled(pos2(start_x + dot_r, rect.center().y), dot_r, fg);
     ui.painter().galley(
         pos2(
-            rect.left() + 17.0,
+            start_x + dot_r * 2.0 + dot_gap,
             rect.center().y - galley.size().y / 2.0 - 0.5,
         ),
         galley,

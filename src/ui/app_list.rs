@@ -628,7 +628,8 @@ fn render_grid_card(
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let max_ver_w = (inner.width() - 112.0).clamp(84.0, theme::VERSION_PILL_MAX_W);
+            let max_ver_w = (inner.width() - (theme::STATUS_PILL_WIDTH + 6.0))
+                .clamp(84.0, theme::VERSION_PILL_MAX_W);
             render_version_pill(ui, app, latest_tag.as_deref(), has_update, max_ver_w);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 render_status_pill(
