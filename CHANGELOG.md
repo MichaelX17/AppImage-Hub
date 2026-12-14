@@ -2,6 +2,19 @@
 
 All notable changes to AppImage Hub.
 
+## 0.3.3 — 2026-12-14
+
+Portable apps list export/import, automated zero-emoji release workflow, and 3-layer AI engineering harness.
+
+### Added
+
+- **release:** Add one-command release workflow and zero-emoji notes generator (`75bc32b`)
+- **export:** Add portable JSON apps list export and import (`c37c453`)
+
+### Maintenance
+
+- **harness:** Add 3-layer AI engineering harness and verification scripts (`3200580`)
+
 ## 0.2.1 — 2026-11-20
 
 Desktop-integration patch release: correct task-manager icon grouping for
