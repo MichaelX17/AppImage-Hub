@@ -2,6 +2,18 @@
 
 All notable changes to AppImage Hub.
 
+## 0.3.4 — 2026-12-14
+
+Uniform status pill sizing across app cards and list rows.
+
+### Fixed & Improved
+
+- **ui:** Use uniform width for app status pills (`1bd0ff9`)
+
+### Maintenance
+
+- **harness:** Add sync-check script and update workflow docs (`a8d40a4`)
+
 ## 0.3.3 — 2026-12-14
 
 Portable apps list export/import, automated zero-emoji release workflow, and 3-layer AI engineering harness.
