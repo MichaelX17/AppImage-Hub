@@ -2,6 +2,14 @@
 
 All notable changes to AppImage Hub.
 
+## 0.3.5 — 2026-12-31
+
+Comprehensive performance and resource consumption optimizations across idle CPU/GPU, 60 FPS UI rendering, RAM/VRAM bounds, async backend I/O, GitHub ETag caching, and release binary size.
+
+### Fixed & Improved
+
+- Optimize idle CPU/GPU, RAM/VRAM bounds, async I/O, and binary size (`dfb12bb`)
+
 ## 0.3.4 — 2026-12-14
 
 Uniform status pill sizing across app cards and list rows.
