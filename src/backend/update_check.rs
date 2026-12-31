@@ -15,17 +15,45 @@ enum CheckUpdateOutcome {
     },
 }
 
+/// RAII guard that removes an in-flight repo entry and wakes waiting tasks even
+/// when the fetch fails, errors, or is cancelled by timeout.
+struct InFlightGuard {
+    key: ReleaseCacheKey,
+    map: InFlightReleases,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_check_update(
     config: Arc<Mutex<Config>>,
-    octo: octocrab::Octocrab,
-    release_cache: Arc<Mutex<HashMap<String, (Instant, github::ReleaseInfo)>>>,
+    octo: github::GithubClient,
+    http: reqwest::Client,
+    release_cache: ReleaseCache,
+    in_flight_releases: InFlightReleases,
     release_cache_ttl: Duration,
-    evt_tx: mpsc::Sender<BackendEvent>,
+    evt_tx: EventSender,
     app_id: String,
 ) {
     let outcome = tokio::time::timeout(
         UPDATE_CHECK_TASK_TIMEOUT,
-        perform_check_update(&config, &octo, &release_cache, release_cache_ttl, &app_id),
+        perform_check_update(
+            &config,
+            &octo,
+            &http,
+            &release_cache,
+            &in_flight_releases,
+            release_cache_ttl,
+            &app_id,
+        ),
     )
     .await;
 
@@ -62,8 +90,10 @@ pub(super) async fn run_check_update(
 
 async fn perform_check_update(
     config: &Arc<Mutex<Config>>,
-    octo: &octocrab::Octocrab,
-    release_cache: &Arc<Mutex<HashMap<String, (Instant, github::ReleaseInfo)>>>,
+    octo: &github::GithubClient,
+    http: &reqwest::Client,
+    release_cache: &ReleaseCache,
+    in_flight_releases: &InFlightReleases,
     release_cache_ttl: Duration,
     app_id: &str,
 ) -> anyhow::Result<CheckUpdateOutcome> {
@@ -87,49 +117,88 @@ async fn perform_check_update(
         }
     };
 
-    let cache_key = repo.trim().to_lowercase();
-    let now = Instant::now();
-    let cached = {
-        let cache = release_cache.lock().ok();
-        cache.and_then(|cache| {
+    let cache_key: ReleaseCacheKey = (
+        repo.trim().to_lowercase(),
+        entry
+            .asset_preference
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase(),
+    );
+
+    let info = loop {
+        let now = Instant::now();
+        let cached = release_cache.lock().ok().and_then(|cache| {
             cache.get(&cache_key).and_then(|(fetched_at, info)| {
                 (now.duration_since(*fetched_at) < release_cache_ttl).then(|| info.clone())
             })
-        })
-    };
-    let info = match cached {
-        Some(info) => info,
-        None => {
-            let info = github::fetch_latest_release_with_selector(
-                octo,
-                &repo,
-                entry.asset_preference.as_deref(),
-            )
-            .await?;
-            if let Ok(mut cache) = release_cache.lock() {
-                cache.insert(cache_key, (now, info.clone()));
+        });
+        if let Some(info) = cached {
+            break info;
+        }
+
+        // Singleflight: if another task is already fetching this exact
+        // (repo, asset_preference), wait for it instead of stampeding GitHub.
+        enum SingleflightSlot {
+            Leader(InFlightGuard),
+            Waiter(Arc<Notify>),
+        }
+        let slot = {
+            let mut in_flight = match in_flight_releases.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if let Some(existing) = in_flight.get(&cache_key) {
+                SingleflightSlot::Waiter(existing.clone())
+            } else {
+                let notify = Arc::new(Notify::new());
+                in_flight.insert(cache_key.clone(), notify.clone());
+                SingleflightSlot::Leader(InFlightGuard {
+                    key: cache_key.clone(),
+                    map: in_flight_releases.clone(),
+                    notify,
+                })
             }
-            info
+        };
+
+        match slot {
+            SingleflightSlot::Leader(_guard) => {
+                let fetched = github::fetch_latest_release_with_selector_and_http(
+                    octo,
+                    Some(http),
+                    &repo,
+                    entry.asset_preference.as_deref(),
+                )
+                .await?;
+                let fetched_at = Instant::now();
+                if let Ok(mut cache) = release_cache.lock() {
+                    cache.retain(|_, (ts, _)| fetched_at.duration_since(*ts) < release_cache_ttl);
+                    cache.insert(cache_key.clone(), (fetched_at, fetched.clone()));
+                }
+                break fetched;
+            }
+            SingleflightSlot::Waiter(notify) => {
+                notify.notified().await;
+            }
         }
     };
 
-    // Confirm the file state off the async runtime: this may hash a large
-    // AppImage when the cheap size/mtime metadata changed.
+    // Combine file verification, baseline hashing, and baseline persistence into
+    // a single blocking task so we never run fsyncs on Tokio async workers.
     let status_entry = entry.clone();
-    let local_issue = tokio::task::spawn_blocking(move || verified_local_file_issue(&status_entry))
-        .await
-        .unwrap_or(None);
-
-    if local_issue.is_none() {
-        let baseline_entry = entry.clone();
-        let baseline = tokio::task::spawn_blocking(move || baseline_fingerprint(&baseline_entry))
-            .await
-            .ok()
-            .flatten();
-        if let Some(fingerprint) = baseline {
-            persist_baseline_fingerprint(config, &entry.id, fingerprint, false);
+    let config_bg = config.clone();
+    let local_issue = tokio::task::spawn_blocking(move || {
+        let issue = verified_local_file_issue(&status_entry);
+        if issue.is_none() {
+            if let Some(fingerprint) = baseline_fingerprint(&status_entry) {
+                persist_baseline_fingerprint(&config_bg, &status_entry.id, fingerprint, false);
+            }
         }
-    }
+        issue
+    })
+    .await
+    .unwrap_or(None);
 
     let commit_changed = is_update_available(
         Some(entry.commit_hash.as_deref().unwrap_or_default()),

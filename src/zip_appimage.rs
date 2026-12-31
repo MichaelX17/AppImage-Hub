@@ -86,6 +86,15 @@ pub fn zip_contains_appimage(path: &Path) -> bool {
 /// uncompressed size cap, `O_NOFOLLOW` temp creation, `sync_all`, and ELF header
 /// verification. Removes `dest_path` on any failure.
 pub fn extract_appimage_from_zip(zip_path: &Path, dest_path: &Path) -> Result<String> {
+    extract_appimage_from_zip_with_sha256(zip_path, dest_path).map(|(name, _)| name)
+}
+
+/// Same as [`extract_appimage_from_zip`], also returning the extracted AppImage's
+/// lowercase hex SHA-256 computed incrementally during extraction.
+pub(crate) fn extract_appimage_from_zip_with_sha256(
+    zip_path: &Path,
+    dest_path: &Path,
+) -> Result<(String, String)> {
     let file = std::fs::File::open(zip_path)
         .with_context(|| format!("failed to open zip archive {}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -95,7 +104,7 @@ pub fn extract_appimage_from_zip(zip_path: &Path, dest_path: &Path) -> Result<St
     let mut best: Option<(usize, i32, String)> = None;
 
     for idx in 0..archive.len() {
-        let entry = archive.by_index(idx)?;
+        let entry = archive.by_index_raw(idx)?;
         if entry.is_dir() {
             continue;
         }
@@ -130,7 +139,7 @@ pub fn extract_appimage_from_zip(zip_path: &Path, dest_path: &Path) -> Result<St
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
 
-    let extract_result = (|| -> Result<()> {
+    let extract_result = (|| -> Result<String> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -138,12 +147,16 @@ pub fn extract_appimage_from_zip(zip_path: &Path, dest_path: &Path) -> Result<St
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut out = opts
+        let raw_out = opts
             .open(dest_path)
             .with_context(|| format!("failed to create {}", dest_path.display()))?;
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, raw_out);
 
         let mut limited = (&mut entry).take(max_bytes.saturating_add(1));
         let mut buf = [0_u8; 64 * 1024];
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut header = [0_u8; 4];
+        let mut header_len = 0_usize;
         let mut total_written: u64 = 0;
         loop {
             let n = limited
@@ -152,31 +165,48 @@ pub fn extract_appimage_from_zip(zip_path: &Path, dest_path: &Path) -> Result<St
             if n == 0 {
                 break;
             }
+            if header_len < 4 {
+                let take = (4 - header_len).min(n);
+                header[header_len..header_len + take].copy_from_slice(&buf[..take]);
+                header_len += take;
+            }
             total_written = total_written
                 .checked_add(n as u64)
                 .ok_or_else(|| anyhow!("extracted AppImage size overflow"))?;
             if total_written > max_bytes {
                 bail!("extracted AppImage '{entry_name}' exceeded the {max_bytes} byte limit");
             }
+            hasher.update(&buf[..n]);
             out.write_all(&buf[..n])
                 .with_context(|| format!("failed writing {}", dest_path.display()))?;
         }
+        if header_len < 4 || &header != b"\x7fELF" {
+            bail!("extracted entry '{entry_name}' is not a valid AppImage");
+        }
         out.flush()
             .with_context(|| format!("failed flushing {}", dest_path.display()))?;
-        out.sync_all()
+        let raw_out = out
+            .into_inner()
+            .map_err(|e| anyhow!("failed flushing {}: {}", dest_path.display(), e.error()))?;
+        raw_out
+            .sync_all()
             .with_context(|| format!("failed syncing {}", dest_path.display()))?;
-        drop(out);
+        drop(raw_out);
 
-        crate::downloader::ensure_elf_header(dest_path)
-            .with_context(|| format!("extracted entry '{entry_name}' is not a valid AppImage"))?;
-        Ok(())
+        let digest = hasher.finish();
+        let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+        for byte in digest.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Ok(hex)
     })();
 
     if extract_result.is_err() {
         let _ = std::fs::remove_file(dest_path);
     }
-    extract_result?;
-    Ok(entry_name)
+    let sha256 = extract_result?;
+    Ok((entry_name, sha256))
 }
 
 fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
@@ -379,7 +409,7 @@ pub async fn remote_zip_contains_appimage(
         return false;
     };
 
-    let Ok(tail_bytes) = resp.bytes().await else {
+    let Some(tail_bytes) = read_bounded_bytes(resp, MAX_REMOTE_CD_BYTES as usize).await else {
         return false;
     };
 
@@ -399,13 +429,35 @@ pub async fn remote_zip_contains_appimage(
             if cd_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
                 return false;
             }
-            let Ok(cd_bytes) = cd_resp.bytes().await else {
+            let Some(cd_bytes) = read_bounded_bytes(cd_resp, MAX_REMOTE_CD_BYTES as usize).await
+            else {
                 return false;
             };
             central_dir_slice_has_appimage(&cd_bytes)
         }
         _ => false,
     }
+}
+
+async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    use futures_util::StreamExt as _;
+    let content_len = resp.content_length();
+    if content_len.is_some_and(|len| len > max_bytes as u64) {
+        return None;
+    }
+    let cap = content_len
+        .map(|len| (len as usize).min(max_bytes))
+        .unwrap_or(0);
+    let mut stream = resp.bytes_stream();
+    let mut out = Vec::with_capacity(cap);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Some(out)
 }
 
 #[cfg(test)]

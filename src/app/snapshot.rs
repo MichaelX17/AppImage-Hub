@@ -122,18 +122,29 @@ impl ManagerApp {
         self.snapshot.apps.len()
     }
 
-    /// Rebuilds the cached app list only when the config was written.
+    /// Rebuilds the cached app list only when the config was written AND the
+    /// application list actually changed (theme/timestamp saves skip rebuilding).
     pub(crate) fn refresh_apps_snapshot(&mut self) -> bool {
         let generation = crate::config::generation();
         if generation == self.snapshot.generation {
             return false;
         }
-        let apps = self
-            .config
-            .lock()
-            .map(|config| config.applications.clone())
-            .unwrap_or_default();
-        self.snapshot.rebuild(generation, apps)
+        let changed_apps = self.config.lock().ok().and_then(|config| {
+            if self.snapshot.generation != u64::MAX
+                && config.applications.as_slice() == self.snapshot.apps.as_ref()
+            {
+                None
+            } else {
+                Some(config.applications.clone())
+            }
+        });
+        match changed_apps {
+            Some(apps) => self.snapshot.rebuild(generation, apps),
+            None => {
+                self.snapshot.generation = generation;
+                false
+            }
+        }
     }
 
     /// Hands the current snapshot to the background scanner.
@@ -160,11 +171,15 @@ impl ManagerApp {
 
     /// Applies the newest scan batch, ignoring stale sequences and deleted apps.
     pub(crate) fn poll_file_scan(&mut self) {
-        while let Ok(batch) = self.scan_rx.try_recv() {
-            if batch.seq != self.scan_seq {
-                continue;
+        let batch = self
+            .scan_latest
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(batch) = batch {
+            if batch.seq == self.scan_seq {
+                apply_file_scan(&mut self.file_issues, &self.snapshot.apps, batch.issues);
             }
-            apply_file_scan(&mut self.file_issues, &self.snapshot.apps, batch.issues);
         }
     }
 
@@ -213,7 +228,17 @@ impl ManagerApp {
                 self.settings_token_rx = None;
                 // Only populate if Settings is still open and user hasn't started typing.
                 if self.show_settings && self.settings_form.github_token.is_empty() {
+                    self.settings_form.initial_github_token = token.clone();
                     self.settings_form.github_token = token;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.settings_token_save_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.settings_token_save_rx = None;
+                if let Err(err) = result {
+                    self.status = Some(format!("failed to save GitHub token: {err}"));
                 }
             }
         }
@@ -260,6 +285,7 @@ fn resolve_icon_uri(app: &AppEntry) -> Option<Arc<str>> {
 pub(crate) struct AppSnapshotCache {
     pub apps: Arc<[AppEntry]>,
     pub meta: Arc<HashMap<String, CachedAppMeta>>,
+    pub github_count: usize,
     generation: u64,
 }
 
@@ -268,9 +294,14 @@ impl AppSnapshotCache {
         Self {
             apps: Arc::from([]),
             meta: Arc::new(HashMap::new()),
+            github_count: 0,
             // Force the first refresh.
             generation: u64::MAX,
         }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Rebuilds the snapshot for `generation`. Returns `true` when it changed.
@@ -278,6 +309,10 @@ impl AppSnapshotCache {
         if generation == self.generation {
             return false;
         }
+        let github_count = apps
+            .iter()
+            .filter(|app| !matches!(app.source, AppSource::LocalOnly))
+            .count();
         let meta = apps
             .iter()
             .map(|app| {
@@ -317,6 +352,7 @@ impl AppSnapshotCache {
             .collect();
         self.apps = apps.into();
         self.meta = Arc::new(meta);
+        self.github_count = github_count;
         self.generation = generation;
         true
     }
@@ -351,44 +387,73 @@ pub(crate) fn apply_file_scan(
     }
 }
 
-/// Spawns the 1 Hz metadata-only scanner. It receives a snapshot of the app
-/// list and reports issues without ever touching the UI thread or executing an
-/// AppImage.
-pub(crate) fn spawn_file_scanner() -> (
+/// Spawns the metadata-only background file scanner. Blocks with zero idle
+/// wakeups when no apps are configured, polls every 5s while apps exist, and
+/// wakes the UI via `ctx.request_repaint()` only when scan results change.
+pub(crate) fn spawn_file_scanner(
+    ctx: egui::Context,
+) -> (
     std::sync::mpsc::Sender<Vec<FileScanSpec>>,
-    std::sync::mpsc::Receiver<FileScanBatch>,
+    Arc<Mutex<Option<FileScanBatch>>>,
 ) {
     let (request_tx, request_rx) = std::sync::mpsc::channel::<Vec<FileScanSpec>>();
-    let (result_tx, result_rx) = std::sync::mpsc::channel::<FileScanBatch>();
-    std::thread::spawn(move || {
-        use std::sync::mpsc::RecvTimeoutError;
+    let latest_slot: Arc<Mutex<Option<FileScanBatch>>> = Arc::new(Mutex::new(None));
+    let slot_bg = latest_slot.clone();
+    std::thread::Builder::new()
+        .name("file-scanner".into())
+        .spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError;
 
-        let mut specs: Vec<FileScanSpec> = Vec::new();
-        let mut seq: u64 = 0;
-        loop {
-            match request_rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(first) => {
-                    let mut latest = first;
-                    while let Ok(next) = request_rx.try_recv() {
-                        latest = next;
+            let mut specs: Vec<FileScanSpec> = Vec::new();
+            let mut seq: u64 = 0;
+            let mut last_sent_issues: Option<Vec<(String, LocalFileIssue)>> = None;
+            loop {
+                let mut spec_changed = false;
+                if specs.is_empty() {
+                    match request_rx.recv() {
+                        Ok(first) => {
+                            let mut latest = first;
+                            while let Ok(next) = request_rx.try_recv() {
+                                latest = next;
+                            }
+                            specs = latest;
+                            seq = seq.wrapping_add(1);
+                            spec_changed = true;
+                        }
+                        Err(_) => return,
                     }
-                    specs = latest;
-                    seq = seq.wrapping_add(1);
+                } else {
+                    match request_rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(first) => {
+                            let mut latest = first;
+                            while let Ok(next) = request_rx.try_recv() {
+                                latest = next;
+                            }
+                            specs = latest;
+                            seq = seq.wrapping_add(1);
+                            spec_changed = true;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                let issues: Vec<(String, LocalFileIssue)> = specs
+                    .iter()
+                    .filter_map(|spec| {
+                        cheap_issue_for_file(&spec.path, spec.fingerprint.as_ref())
+                            .map(|issue| (spec.id.clone(), issue))
+                    })
+                    .collect();
+                let changed = spec_changed || last_sent_issues.as_ref() != Some(&issues);
+                if changed {
+                    last_sent_issues = Some(issues.clone());
+                    if let Ok(mut guard) = slot_bg.lock() {
+                        *guard = Some(FileScanBatch { seq, issues });
+                    }
+                    ctx.request_repaint();
+                }
             }
-            let issues = specs
-                .iter()
-                .filter_map(|spec| {
-                    cheap_issue_for_file(&spec.path, spec.fingerprint.as_ref())
-                        .map(|issue| (spec.id.clone(), issue))
-                })
-                .collect();
-            if result_tx.send(FileScanBatch { seq, issues }).is_err() {
-                return;
-            }
-        }
-    });
-    (request_tx, result_rx)
+        })
+        .ok();
+    (request_tx, latest_slot)
 }

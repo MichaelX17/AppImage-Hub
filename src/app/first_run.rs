@@ -57,7 +57,7 @@ impl ManagerApp {
                     );
 
                     child.add(
-                        egui::Image::new(egui::include_image!("../../assets/logo.png"))
+                        crate::ui::brand_logo_image(ctx)
                             .fit_to_exact_size(vec2(76.0, 76.0))
                             .corner_radius(CornerRadius::same(18)),
                     );

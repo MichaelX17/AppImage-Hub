@@ -51,6 +51,46 @@ fn card_layout_params(ui_width: f32) -> CardLayout {
     }
 }
 
+struct FilteredAppsCache {
+    snapshot_gen: u64,
+    nav_filter: NavFilter,
+    sort_by: AppSortBy,
+    query: String,
+    updates_fingerprint: u64,
+    indices: Vec<usize>,
+}
+
+impl Default for FilteredAppsCache {
+    fn default() -> Self {
+        Self {
+            snapshot_gen: u64::MAX,
+            nav_filter: NavFilter::All,
+            sort_by: AppSortBy::Name,
+            query: String::new(),
+            updates_fingerprint: 0,
+            indices: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static FILTERED_APPS_CACHE: std::cell::RefCell<FilteredAppsCache> =
+        std::cell::RefCell::new(FilteredAppsCache::default());
+}
+
+fn updates_set_fingerprint(map: &HashMap<String, crate::app::AvailableUpdate>) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    // Order-independent sum hash of keys + length so membership changes always
+    // invalidate the Updates filter cache without sorting keys.
+    let mut acc = map.len() as u64;
+    for key in map.keys() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        acc = acc.wrapping_add(h.finish());
+    }
+    acc
+}
+
 pub(crate) fn render(
     ui: &mut egui::Ui,
     apps: &[AppEntry],
@@ -63,37 +103,68 @@ pub(crate) fn render(
         return;
     }
 
-    let query = mgr.search_query.trim().to_lowercase();
+    let query_trimmed = mgr.search_query.trim();
     let nav_filter = mgr.nav_filter;
-    let mut sorted_apps: Vec<&AppEntry> = apps
-        .iter()
-        .filter(|app| {
-            let matches_nav = match nav_filter {
-                NavFilter::All => true,
-                NavFilter::Updates => mgr.update_available.contains_key(&app.id),
-                NavFilter::Github => !matches!(app.source, AppSource::LocalOnly),
-                NavFilter::Local => matches!(app.source, AppSource::LocalOnly),
-            };
-            if !matches_nav {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            if let Some(cached) = meta.get(&app.id) {
-                cached.name_lower.contains(&query)
-                    || cached
-                        .repo_lower
-                        .as_deref()
-                        .is_some_and(|r| r.contains(&query))
-            } else {
-                app.display_name.to_lowercase().contains(&query)
-                    || source_text(app).is_some_and(|repo| repo.to_lowercase().contains(&query))
-            }
-        })
-        .collect();
+    let sort_by = mgr.sort_by;
+    let snapshot_gen = mgr.snapshot.generation();
+    let updates_fp = if nav_filter == NavFilter::Updates {
+        updates_set_fingerprint(&mgr.update_available)
+    } else {
+        0
+    };
 
-    sort_apps(&mut sorted_apps, meta, mgr.sort_by);
+    // Reuse cached filtered+sorted indices across frames (0 allocations and
+    // 0 O(N log N) sorting while browsing, hovering, or animating at 60 FPS).
+    let sorted_indices: Vec<usize> = FILTERED_APPS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let hit = cache.snapshot_gen == snapshot_gen
+            && cache.nav_filter == nav_filter
+            && cache.sort_by == sort_by
+            && cache.query == query_trimmed
+            && (nav_filter != NavFilter::Updates || cache.updates_fingerprint == updates_fp);
+        if !hit {
+            let query_lower = query_trimmed.to_lowercase();
+            cache.indices.clear();
+            for (idx, app) in apps.iter().enumerate() {
+                let matches_nav = match nav_filter {
+                    NavFilter::All => true,
+                    NavFilter::Updates => mgr.update_available.contains_key(&app.id),
+                    NavFilter::Github => !matches!(app.source, AppSource::LocalOnly),
+                    NavFilter::Local => matches!(app.source, AppSource::LocalOnly),
+                };
+                if !matches_nav {
+                    continue;
+                }
+                if !query_lower.is_empty() {
+                    let matched = if let Some(cached) = meta.get(&app.id) {
+                        cached.name_lower.contains(&query_lower)
+                            || cached
+                                .repo_lower
+                                .as_deref()
+                                .is_some_and(|r| r.contains(&query_lower))
+                    } else {
+                        app.display_name.to_lowercase().contains(&query_lower)
+                            || source_text(app)
+                                .is_some_and(|repo| repo.to_lowercase().contains(&query_lower))
+                    };
+                    if !matched {
+                        continue;
+                    }
+                }
+                cache.indices.push(idx);
+            }
+            sort_app_indices(&mut cache.indices, apps, meta, sort_by);
+            cache.snapshot_gen = snapshot_gen;
+            cache.nav_filter = nav_filter;
+            cache.sort_by = sort_by;
+            cache.query.clear();
+            cache.query.push_str(query_trimmed);
+            cache.updates_fingerprint = updates_fp;
+        }
+        cache.indices.clone()
+    });
+
+    let query_empty = query_trimmed.is_empty();
 
     egui::ScrollArea::vertical()
         .id_salt("apps_main_scroll")
@@ -101,7 +172,7 @@ pub(crate) fn render(
         .show(ui, |ui| {
             // Bento summary strip on All Apps when not actively searching
             if nav_filter == NavFilter::All
-                && query.is_empty()
+                && query_empty
                 && !matches!(size_class, SizeClass::Tight)
             {
                 render_bento_summary(ui, apps, mgr, size_class);
@@ -111,14 +182,16 @@ pub(crate) fn render(
                 ui.add_space(theme::SPACE_MD);
             }
 
-            if sorted_apps.is_empty() {
+            if sorted_indices.is_empty() {
                 render_filtered_empty_state(ui, mgr);
                 return;
             }
 
             match mgr.view_mode {
-                ViewMode::Grid => render_bento_grid(ui, &sorted_apps, meta, mgr),
-                ViewMode::List => render_dense_list(ui, &sorted_apps, meta, mgr, size_class),
+                ViewMode::Grid => render_bento_grid(ui, apps, &sorted_indices, meta, mgr),
+                ViewMode::List => {
+                    render_dense_list(ui, apps, &sorted_indices, meta, mgr, size_class)
+                }
             }
 
             // Extra breathing room at bottom so floating activity dock never covers the last card
@@ -224,10 +297,7 @@ fn render_bento_summary(
     size_class: SizeClass,
 ) {
     let total = apps.len();
-    let github_count = apps
-        .iter()
-        .filter(|a| !matches!(a.source, AppSource::LocalOnly))
-        .count();
+    let github_count = mgr.snapshot.github_count;
     let local_count = total.saturating_sub(github_count);
     let updates_count = mgr.updates_available_count();
     let has_active_dl = !mgr.ops.is_empty();
@@ -494,21 +564,48 @@ fn bento_stat_tile(
 
 fn render_bento_grid(
     ui: &mut egui::Ui,
-    apps: &[&AppEntry],
+    apps: &[AppEntry],
+    indices: &[usize],
     meta: &HashMap<String, CachedAppMeta>,
     mgr: &mut ManagerApp,
 ) {
     let gap = 14.0;
+    let card_h = 178.0;
     let avail = (ui.available_width() - 2.0).max(260.0);
     let cols = ((avail + gap) / (296.0 + gap)).floor().clamp(1.0, 3.0) as usize;
     let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
         .floor()
         .max(240.0);
 
-    for chunk in apps.chunks(cols) {
+    let total_rows = indices.len().div_ceil(cols);
+    if total_rows == 0 {
+        return;
+    }
+
+    // Viewport culling: render only rows intersecting the scroll clip rect
+    // (plus 1 row overscan above/below for smooth scrolling), keeping cost O(visible).
+    let item_y = ui.spacing().item_spacing.y;
+    let row_pitch = card_h + gap + item_y;
+    let clip = ui.clip_rect();
+    let origin_y = ui.cursor().top();
+    let first_row = (((clip.top() - origin_y) / row_pitch).floor().max(0.0) as usize)
+        .saturating_sub(1)
+        .min(total_rows);
+    let last_row =
+        ((((clip.bottom() - origin_y) / row_pitch).ceil().max(0.0) as usize) + 1).min(total_rows);
+
+    if first_row > 0 {
+        ui.allocate_space(vec2(avail, first_row as f32 * row_pitch - item_y));
+    }
+
+    for row_idx in first_row..last_row {
+        let start = row_idx * cols;
+        let end = (start + cols).min(indices.len());
+        let chunk = &indices[start..end];
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for app in chunk {
+            for &app_idx in chunk {
+                let app = &apps[app_idx];
                 ui.push_id(&app.id, |ui| {
                     let icon_uri = meta.get(&app.id).and_then(|m| m.icon_uri.as_deref());
                     render_grid_card(ui, mgr, app, icon_uri, card_w);
@@ -516,6 +613,14 @@ fn render_bento_grid(
             }
         });
         ui.add_space(gap);
+    }
+
+    let trailing_rows = total_rows.saturating_sub(last_row);
+    if trailing_rows > 0 {
+        ui.allocate_space(vec2(
+            avail,
+            (trailing_rows as f32 * row_pitch - item_y).max(0.0),
+        ));
     }
 }
 
@@ -526,26 +631,13 @@ fn render_grid_card(
     icon_uri: Option<&str>,
     card_w: f32,
 ) {
-    let update_info = mgr.update_available.get(&app.id).cloned();
-    let latest_tag = update_info.as_ref().map(|u| u.tag.clone());
-    let has_update = update_info.is_some();
+    let has_update = mgr.update_available.contains_key(&app.id);
     let file_issue = mgr.file_issues.get(&app.id).copied();
 
-    let (downloading, failed_msg) = match mgr.app_download_state(&app.id) {
-        AppDownloadState::Downloading => (true, None),
-        AppDownloadState::Failed(failed) => (
-            false,
-            Some((failed.message.clone(), failed.retry.is_some())),
-        ),
-        AppDownloadState::Idle => (false, None),
-    };
-
-    let card_state = if downloading {
-        CardState::Downloading
-    } else if failed_msg.is_some() {
-        CardState::Failed
-    } else {
-        CardState::Idle
+    let (card_state, failed_can_retry) = match mgr.app_download_state(&app.id) {
+        AppDownloadState::Downloading => (CardState::Downloading, false),
+        AppDownloadState::Failed(failed) => (CardState::Failed, failed.retry.is_some()),
+        AppDownloadState::Idle => (CardState::Idle, false),
     };
 
     let mut actions = CardActions::default();
@@ -630,17 +722,10 @@ fn render_grid_card(
             ui.spacing_mut().item_spacing.x = 6.0;
             let max_ver_w = (inner.width() - (theme::STATUS_PILL_WIDTH + 6.0))
                 .clamp(84.0, theme::VERSION_PILL_MAX_W);
-            render_version_pill(ui, app, latest_tag.as_deref(), has_update, max_ver_w);
+            let latest_tag = mgr.update_available.get(&app.id).map(|u| u.tag.as_str());
+            render_version_pill(ui, app, latest_tag, has_update, max_ver_w);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                render_status_pill(
-                    ui,
-                    app,
-                    card_state,
-                    has_update,
-                    file_issue,
-                    mgr,
-                    latest_tag.as_deref(),
-                );
+                render_status_pill(ui, app, card_state, has_update, file_issue, mgr, latest_tag);
             });
         },
     );
@@ -669,11 +754,12 @@ fn render_grid_card(
                                 .font(fonts::medium(12.5))
                                 .color(theme::accent()),
                         );
-                        ui.ctx().request_repaint();
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(16));
                     }
                     CardState::Failed => {
-                        if let Some((msg, can_retry)) = failed_msg.as_ref() {
-                            ui.add_enabled_ui(*can_retry, |ui| {
+                        if let AppDownloadState::Failed(failed) = mgr.app_download_state(&app.id) {
+                            ui.add_enabled_ui(failed_can_retry, |ui| {
                                 if theme::pill_action(
                                     ui,
                                     Some(Icon::Refresh),
@@ -686,6 +772,7 @@ fn render_grid_card(
                                     actions.retry_app = true;
                                 }
                             });
+                            let msg = failed.message.as_str();
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(msg)
@@ -773,25 +860,57 @@ fn render_grid_card(
         &mut actions,
     );
     ui.data_mut(|d| d.insert_temp(menu_id, menu_open));
-    apply_card_actions(mgr, app, update_info, actions);
+    apply_card_actions(mgr, app, actions);
 }
 
 // ─── Linear-Style Dense List View ──────────────────────────────────────────
 
 fn render_dense_list(
     ui: &mut egui::Ui,
-    apps: &[&AppEntry],
+    apps: &[AppEntry],
+    indices: &[usize],
     meta: &HashMap<String, CachedAppMeta>,
     mgr: &mut ManagerApp,
     size_class: SizeClass,
 ) {
     let narrow = matches!(size_class, SizeClass::Narrow | SizeClass::Tight);
-    for app in apps {
+    let total_rows = indices.len();
+    if total_rows == 0 {
+        return;
+    }
+
+    let row_h = if narrow { 104.0 } else { 66.0 };
+    let gap = 8.0;
+    let item_y = ui.spacing().item_spacing.y;
+    let row_pitch = row_h + gap + item_y;
+    let clip = ui.clip_rect();
+    let origin_y = ui.cursor().top();
+    let avail = ui.available_width().max(260.0);
+    let first_row = (((clip.top() - origin_y) / row_pitch).floor().max(0.0) as usize)
+        .saturating_sub(1)
+        .min(total_rows);
+    let last_row =
+        ((((clip.bottom() - origin_y) / row_pitch).ceil().max(0.0) as usize) + 1).min(total_rows);
+
+    if first_row > 0 {
+        ui.allocate_space(vec2(avail, first_row as f32 * row_pitch - item_y));
+    }
+
+    for &app_idx in &indices[first_row..last_row] {
+        let app = &apps[app_idx];
         ui.push_id(&app.id, |ui| {
             let icon_uri = meta.get(&app.id).and_then(|m| m.icon_uri.as_deref());
             render_list_row(ui, mgr, app, icon_uri, narrow);
         });
-        ui.add_space(8.0);
+        ui.add_space(gap);
+    }
+
+    let trailing_rows = total_rows.saturating_sub(last_row);
+    if trailing_rows > 0 {
+        ui.allocate_space(vec2(
+            avail,
+            (trailing_rows as f32 * row_pitch - item_y).max(0.0),
+        ));
     }
 }
 
@@ -802,26 +921,13 @@ fn render_list_row(
     icon_uri: Option<&str>,
     narrow: bool,
 ) {
-    let update_info = mgr.update_available.get(&app.id).cloned();
-    let latest_tag = update_info.as_ref().map(|u| u.tag.clone());
-    let has_update = update_info.is_some();
+    let has_update = mgr.update_available.contains_key(&app.id);
     let file_issue = mgr.file_issues.get(&app.id).copied();
 
-    let (downloading, failed_msg) = match mgr.app_download_state(&app.id) {
-        AppDownloadState::Downloading => (true, None),
-        AppDownloadState::Failed(failed) => (
-            false,
-            Some((failed.message.clone(), failed.retry.is_some())),
-        ),
-        AppDownloadState::Idle => (false, None),
-    };
-
-    let card_state = if downloading {
-        CardState::Downloading
-    } else if failed_msg.is_some() {
-        CardState::Failed
-    } else {
-        CardState::Idle
+    let (card_state, failed_can_retry) = match mgr.app_download_state(&app.id) {
+        AppDownloadState::Downloading => (CardState::Downloading, false),
+        AppDownloadState::Failed(failed) => (CardState::Failed, failed.retry.is_some()),
+        AppDownloadState::Idle => (CardState::Idle, false),
     };
 
     let mut actions = CardActions::default();
@@ -870,7 +976,8 @@ fn render_list_row(
                 );
                 if !narrow {
                     let max_ver_w = (info_w * 0.48).clamp(84.0, theme::VERSION_PILL_MAX_W);
-                    render_version_pill(ui, app, latest_tag.as_deref(), has_update, max_ver_w);
+                    let latest_tag = mgr.update_available.get(&app.id).map(|u| u.tag.as_str());
+                    render_version_pill(ui, app, latest_tag, has_update, max_ver_w);
                 }
             });
             match source_text(app) {
@@ -916,21 +1023,19 @@ fn render_list_row(
                         );
                     }
                     CardState::Failed => {
-                        if let Some((_, can_retry)) = failed_msg.as_ref() {
-                            ui.add_enabled_ui(*can_retry, |ui| {
-                                if theme::pill_action(
-                                    ui,
-                                    Some(Icon::Refresh),
-                                    "Retry",
-                                    ButtonTone::Primary,
-                                    30.0,
-                                )
-                                .clicked()
-                                {
-                                    actions.retry_app = true;
-                                }
-                            });
-                        }
+                        ui.add_enabled_ui(failed_can_retry, |ui| {
+                            if theme::pill_action(
+                                ui,
+                                Some(Icon::Refresh),
+                                "Retry",
+                                ButtonTone::Primary,
+                                30.0,
+                            )
+                            .clicked()
+                            {
+                                actions.retry_app = true;
+                            }
+                        });
                     }
                     CardState::Idle => {
                         if has_update {
@@ -971,15 +1076,8 @@ fn render_list_row(
                 }
 
                 ui.add_space(4.0);
-                render_status_pill(
-                    ui,
-                    app,
-                    card_state,
-                    has_update,
-                    file_issue,
-                    mgr,
-                    latest_tag.as_deref(),
-                );
+                let latest_tag = mgr.update_available.get(&app.id).map(|u| u.tag.as_str());
+                render_status_pill(ui, app, card_state, has_update, file_issue, mgr, latest_tag);
             });
         } else {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -1029,15 +1127,8 @@ fn render_list_row(
                 if theme::icon_button(ui, Icon::Edit, 30.0, false, "Edit").clicked() {
                     actions.edit = true;
                 }
-                render_status_pill(
-                    ui,
-                    app,
-                    card_state,
-                    has_update,
-                    file_issue,
-                    mgr,
-                    latest_tag.as_deref(),
-                );
+                let latest_tag = mgr.update_available.get(&app.id).map(|u| u.tag.as_str());
+                render_status_pill(ui, app, card_state, has_update, file_issue, mgr, latest_tag);
             });
         });
     }
@@ -1055,7 +1146,7 @@ fn render_list_row(
         &mut actions,
     );
     ui.data_mut(|d| d.insert_temp(menu_id, menu_open));
-    apply_card_actions(mgr, app, update_info, actions);
+    apply_card_actions(mgr, app, actions);
 }
 
 // ─── Shared Card Parts ─────────────────────────────────────────────────────
@@ -1371,12 +1462,7 @@ struct CardActions {
     accept_current: bool,
 }
 
-fn apply_card_actions(
-    mgr: &mut ManagerApp,
-    app: &AppEntry,
-    update_info: Option<crate::app::AvailableUpdate>,
-    actions: CardActions,
-) {
+fn apply_card_actions(mgr: &mut ManagerApp, app: &AppEntry, actions: CardActions) {
     if actions.retry_app {
         mgr.retry_failed_for_app(&app.id);
     }
@@ -1390,7 +1476,7 @@ fn apply_card_actions(
         mgr.open_edit(app);
     }
     if actions.update {
-        if let Some(update) = update_info {
+        if let Some(update) = mgr.update_available.get(&app.id).cloned() {
             mgr.start_update_download(
                 app.id.clone(),
                 update.url,
@@ -1552,27 +1638,36 @@ fn app_name_lower<'a>(
     }
 }
 
-fn sort_apps(apps: &mut [&AppEntry], meta: &HashMap<String, CachedAppMeta>, sort_by: AppSortBy) {
+fn sort_app_indices(
+    indices: &mut [usize],
+    apps: &[AppEntry],
+    meta: &HashMap<String, CachedAppMeta>,
+    sort_by: AppSortBy,
+) {
     match sort_by {
-        AppSortBy::Name => {
-            apps.sort_by(|a, b| app_name_lower(a, meta).cmp(&app_name_lower(b, meta)))
-        }
-        AppSortBy::Size => apps.sort_by(|a, b| {
+        AppSortBy::Name => indices.sort_by(|&ai, &bi| {
+            app_name_lower(&apps[ai], meta).cmp(&app_name_lower(&apps[bi], meta))
+        }),
+        AppSortBy::Size => indices.sort_by(|&ai, &bi| {
+            let (a, b) = (&apps[ai], &apps[bi]);
             std::cmp::Reverse(app_size(a, meta))
                 .cmp(&std::cmp::Reverse(app_size(b, meta)))
                 .then_with(|| app_name_lower(a, meta).cmp(&app_name_lower(b, meta)))
         }),
-        AppSortBy::DateAdded => apps.sort_by(|a, b| {
+        AppSortBy::DateAdded => indices.sort_by(|&ai, &bi| {
+            let (a, b) = (&apps[ai], &apps[bi]);
             std::cmp::Reverse(app_added_at(a, meta))
                 .cmp(&std::cmp::Reverse(app_added_at(b, meta)))
                 .then_with(|| app_name_lower(a, meta).cmp(&app_name_lower(b, meta)))
         }),
-        AppSortBy::Github => apps.sort_by(|a, b| {
+        AppSortBy::Github => indices.sort_by(|&ai, &bi| {
+            let (a, b) = (&apps[ai], &apps[bi]);
             std::cmp::Reverse(source_rank(a))
                 .cmp(&std::cmp::Reverse(source_rank(b)))
                 .then_with(|| app_name_lower(a, meta).cmp(&app_name_lower(b, meta)))
         }),
-        AppSortBy::Local => apps.sort_by(|a, b| {
+        AppSortBy::Local => indices.sort_by(|&ai, &bi| {
+            let (a, b) = (&apps[ai], &apps[bi]);
             source_rank(a)
                 .cmp(&source_rank(b))
                 .then_with(|| app_name_lower(a, meta).cmp(&app_name_lower(b, meta)))
@@ -1580,30 +1675,25 @@ fn sort_apps(apps: &mut [&AppEntry], meta: &HashMap<String, CachedAppMeta>, sort
     }
 }
 
+#[cfg(test)]
+fn sort_apps(apps: &mut [&AppEntry], meta: &HashMap<String, CachedAppMeta>, sort_by: AppSortBy) {
+    let owned: Vec<AppEntry> = apps.iter().map(|a| (*a).clone()).collect();
+    let mut indices: Vec<usize> = (0..owned.len()).collect();
+    sort_app_indices(&mut indices, &owned, meta, sort_by);
+    let snapshot: Vec<&AppEntry> = apps.to_vec();
+    for (slot, &idx) in apps.iter_mut().zip(&indices) {
+        *slot = snapshot[idx];
+    }
+}
+
 fn app_size(app: &AppEntry, meta: &HashMap<String, CachedAppMeta>) -> u64 {
-    meta.get(&app.id)
-        .map(|cached| cached.size)
-        .unwrap_or_else(|| {
-            app.local_path
-                .metadata()
-                .map(|metadata| metadata.len())
-                .unwrap_or(0)
-        })
+    meta.get(&app.id).map(|cached| cached.size).unwrap_or(0)
 }
 
 fn app_added_at(app: &AppEntry, meta: &HashMap<String, CachedAppMeta>) -> i64 {
-    if let Some(cached) = meta.get(&app.id) {
-        return cached.added_at;
-    }
-    app.added_at.unwrap_or_else(|| {
-        app.local_path
-            .metadata()
-            .ok()
-            .and_then(|meta| meta.created().or_else(|_| meta.modified()).ok())
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs() as i64)
-            .unwrap_or(0)
-    })
+    meta.get(&app.id)
+        .map(|cached| cached.added_at)
+        .unwrap_or_else(|| app.added_at.unwrap_or(0))
 }
 
 fn source_rank(app: &AppEntry) -> u8 {

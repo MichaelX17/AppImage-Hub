@@ -55,6 +55,10 @@ pub fn paint_rotated(
     color: Color32,
     angle: f32,
 ) {
+    let bounds = egui::Rect::from_center_size(center, vec2(size, size));
+    if !painter.clip_rect().intersects(bounds) {
+        return;
+    }
     let s = size / 24.0;
     let sw = (1.65 * s).clamp(1.2, 2.4);
     let stroke = Stroke::new(sw, color);
@@ -78,18 +82,23 @@ pub fn paint_rotated(
     };
 
     let poly = |pts: &[(f32, f32)]| {
-        let mapped: Vec<Pos2> = pts.iter().map(|&(x, y)| pt(x, y)).collect();
-        painter.add(Shape::line(mapped, stroke));
+        for pair in pts.windows(2) {
+            painter.line_segment([pt(pair[0].0, pair[0].1), pt(pair[1].0, pair[1].1)], stroke);
+        }
     };
 
     let arc = |cx: f32, cy: f32, r: f32, a0: f32, a1: f32, steps: usize| {
-        let mut pts = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let a = a0 + (a1 - a0) * t;
-            pts.push(pt(cx + r * a.cos(), cy + r * a.sin()));
+        if steps == 0 {
+            return;
         }
-        painter.add(Shape::line(pts, stroke));
+        let inv = 1.0 / steps as f32;
+        let mut prev = pt(cx + r * a0.cos(), cy + r * a0.sin());
+        for i in 1..=steps {
+            let a = a0 + (a1 - a0) * (i as f32 * inv);
+            let curr = pt(cx + r * a.cos(), cy + r * a.sin());
+            painter.line_segment([prev, curr], stroke);
+            prev = curr;
+        }
     };
 
     match icon {

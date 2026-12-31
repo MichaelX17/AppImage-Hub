@@ -17,11 +17,13 @@ egui = "0.31"
 # `file` is required for the `file://` icon URIs used by the app cards;
 # `image`/`svg` cover PNG and SVG icons.
 egui_extras = { version = "0.31", features = ["file", "image", "svg"] }
+# Already present in the dependency graph via egui_extras; used directly to
+# downscale oversized (>128px) extracted PNG icons before saving to disk.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Async runtime & HTTP
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "time", "macros", "net", "io-util"] }
-reqwest = { version = "0.12", features = ["stream"] }
-octocrab = "0.43"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2", "stream", "system-proxy", "charset"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = "0.3"
 
@@ -59,6 +61,7 @@ incremental = true
 debug = 0        # no debug info for dependencies
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"

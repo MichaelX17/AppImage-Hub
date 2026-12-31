@@ -30,8 +30,19 @@ pub fn render(
         render_floating_dock(ctx, mgr, size_class);
     }
 
-    if mgr.last_checked.is_some() {
-        ctx.request_repaint_after(std::time::Duration::from_secs(30));
+    if let Some(last_checked) = mgr.last_checked {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused {
+            let elapsed = last_checked.elapsed().as_secs();
+            let next_tick = if elapsed < 60 {
+                std::time::Duration::from_secs(10)
+            } else if elapsed < 3600 {
+                std::time::Duration::from_secs(60)
+            } else {
+                std::time::Duration::from_secs(3600)
+            };
+            ctx.request_repaint_after(next_tick);
+        }
     }
 }
 
@@ -83,7 +94,7 @@ fn collect_notifications(
             let opacity = fade_in.min(fade_out);
 
             if elapsed < TOAST_FADE_SECS || now >= fade_out_start {
-                ctx.request_repaint();
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
             } else {
                 let wait = (fade_out_start - now).max(0.01);
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));

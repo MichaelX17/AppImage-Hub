@@ -33,12 +33,12 @@ pub(super) async fn run_self_update(
     asset_size: u64,
     updated_at: Option<String>,
     cancel: Arc<AtomicBool>,
-    evt_tx: mpsc::Sender<BackendEvent>,
+    evt_tx: EventSender,
 ) {
     let temp = downloader::temp_path_for(&target);
     let progress_tx = evt_tx.clone();
     let result =
-        downloader::download_to_path_with_progress(&http, &url, &temp, cancel, move |progress| {
+        downloader::download_to_path_with_sha256(&http, &url, &temp, cancel, move |progress| {
             let _ = progress_tx.try_send(BackendEvent::HubUpdateProgress {
                 fraction: progress.fraction,
             });
@@ -46,79 +46,62 @@ pub(super) async fn run_self_update(
         .await;
 
     match result {
-        Ok(()) => {
+        Ok(actual_sha256) => {
             if let Some(expected) = &expected_digest {
-                let temp_copy = temp.clone();
-                let expected_copy = expected.clone();
-                let verify_res = tokio::task::spawn_blocking(move || {
-                    let actual = crate::config::sha256_file(&temp_copy).ok_or_else(|| {
-                        anyhow::anyhow!("failed to hash downloaded temporary file")
-                    })?;
-                    eprintln!(
-                        "[SelfUpdate] Downloaded binary hash: {}, expected hash: {}",
-                        normalize_sha256_digest(&actual),
-                        normalize_sha256_digest(&expected_copy)
-                    );
-                    verify_downloaded_sha256(&actual, &expected_copy)
-                })
-                .await;
-
-                match verify_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        let _ = std::fs::remove_file(&temp);
-                        let _ = evt_tx
-                            .send(BackendEvent::HubUpdateFailed {
-                                message: format!("verification failed: {e:#}"),
-                            })
-                            .await;
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&temp);
-                        let _ = evt_tx
-                            .send(BackendEvent::HubUpdateFailed {
-                                message: format!("verification task panicked: {e:#}"),
-                            })
-                            .await;
-                        return;
-                    }
+                eprintln!(
+                    "[SelfUpdate] Downloaded binary hash: {}, expected hash: {}",
+                    normalize_sha256_digest(&actual_sha256),
+                    normalize_sha256_digest(expected)
+                );
+                if let Err(e) = verify_downloaded_sha256(&actual_sha256, expected) {
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    let _ = evt_tx
+                        .send(BackendEvent::HubUpdateFailed {
+                            message: format!("verification failed: {e:#}"),
+                        })
+                        .await;
+                    return;
                 }
             }
 
-            if let Err(e) = permissions::set_executable(&temp) {
-                let _ = std::fs::remove_file(&temp);
-                let _ = evt_tx
-                    .send(BackendEvent::HubUpdateFailed {
-                        message: format!("chmod failed: {e:#}"),
-                    })
-                    .await;
-                return;
-            }
-            if let Err(e) = downloader::atomic_replace(&temp, &target) {
-                let _ = std::fs::remove_file(&temp);
-                let _ = evt_tx
-                    .send(BackendEvent::HubUpdateFailed {
-                        message: format!("replace failed: {e:#}"),
-                    })
-                    .await;
-                return;
-            }
+            let temp_bg = temp.clone();
+            let swap_res = tokio::task::spawn_blocking(move || {
+                permissions::set_executable(&temp_bg)
+                    .map_err(|e| format!("chmod failed: {e:#}"))?;
+                downloader::atomic_replace(&temp_bg, &target)
+                    .map_err(|e| format!("replace failed: {e:#}"))?;
+                if let Ok(mut cfg) = config.lock() {
+                    cfg.last_hub_update = Some(crate::config::HubUpdateState {
+                        asset_id,
+                        asset_size,
+                        updated_at,
+                    });
+                    let _ = cfg.save();
+                }
+                Ok::<(), String>(())
+            })
+            .await;
 
-            // Persist the fallback state upon successful update.
-            if let Ok(mut cfg) = config.lock() {
-                cfg.last_hub_update = Some(crate::config::HubUpdateState {
-                    asset_id,
-                    asset_size,
-                    updated_at,
-                });
-                let _ = cfg.save();
+            match swap_res {
+                Ok(Ok(())) => {
+                    let _ = evt_tx.send(BackendEvent::HubUpdateReady).await;
+                }
+                Ok(Err(message)) => {
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    let _ = evt_tx.send(BackendEvent::HubUpdateFailed { message }).await;
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    let _ = evt_tx
+                        .send(BackendEvent::HubUpdateFailed {
+                            message: format!("self-update swap task failed: {e}"),
+                        })
+                        .await;
+                }
             }
-
-            let _ = evt_tx.send(BackendEvent::HubUpdateReady).await;
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&temp);
+            let _ = tokio::fs::remove_file(&temp).await;
             let _ = evt_tx
                 .send(BackendEvent::HubUpdateFailed {
                     message: format!("{e:#}"),

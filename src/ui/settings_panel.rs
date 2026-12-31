@@ -71,6 +71,9 @@ pub struct SettingsFormState {
     pub hub_start_menu_category: String,
     pub hub_desktop_shortcut: bool,
     pub github_token: String,
+    /// Snapshot of the token loaded when Settings opened; avoids running
+    /// Argon2id / keyring writes when the user saves unrelated settings.
+    pub initial_github_token: String,
     pub show_token: bool,
 }
 
@@ -85,6 +88,7 @@ impl Default for SettingsFormState {
             hub_start_menu_category: "Utility".to_string(),
             hub_desktop_shortcut: false,
             github_token: String::new(),
+            initial_github_token: String::new(),
             show_token: false,
         }
     }
@@ -916,7 +920,7 @@ fn render_about_tab(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
     theme::settings_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.add(
-                egui::Image::new(egui::include_image!("../../assets/logo.png"))
+                crate::ui::brand_logo_image(ui.ctx())
                     .fit_to_exact_size(vec2(52.0, 52.0))
                     .corner_radius(CornerRadius::same(13)),
             );

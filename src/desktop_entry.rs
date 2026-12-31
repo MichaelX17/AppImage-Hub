@@ -326,12 +326,16 @@ fn update_mimeapps_defaults(desktop_filename: &str, mime_types: Option<&str>) ->
         return Ok(());
     }
 
+    let next_content = out.join("\n") + "\n";
+    if path.exists() && next_content == content {
+        return Ok(());
+    }
+
     if path.exists() {
         let backup = path.with_extension("list.bak");
         let _ = std::fs::copy(&path, backup);
     }
-    let content = out.join("\n") + "\n";
-    crate::fsutil::write_atomic(&path, content.as_bytes())
+    crate::fsutil::write_atomic(&path, next_content.as_bytes())
         .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
 }
@@ -344,20 +348,30 @@ fn refresh_menu_cache(applications_dir: &Path) {
     static SENDER: OnceLock<mpsc::Sender<std::path::PathBuf>> = OnceLock::new();
     let sender = SENDER.get_or_init(|| {
         let (sender, receiver) = mpsc::channel::<std::path::PathBuf>();
-        std::thread::spawn(move || {
-            let mut pending: Option<std::path::PathBuf> = None;
-            loop {
-                match receiver.recv_timeout(std::time::Duration::from_secs(1)) {
-                    Ok(directory) => pending = Some(directory),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Some(directory) = pending.take() {
-                            run_menu_cache_commands(&directory);
+        std::thread::Builder::new()
+            .name("menu-cache-refresh".into())
+            .spawn(move || {
+                let mut pending: Option<std::path::PathBuf> = None;
+                loop {
+                    if pending.is_none() {
+                        match receiver.recv() {
+                            Ok(directory) => pending = Some(directory),
+                            Err(_) => return,
+                        }
+                    } else {
+                        match receiver.recv_timeout(std::time::Duration::from_secs(1)) {
+                            Ok(directory) => pending = Some(directory),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if let Some(directory) = pending.take() {
+                                    run_menu_cache_commands(&directory);
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
-            }
-        });
+            })
+            .ok();
         sender
     });
     let _ = sender.send(applications_dir.to_path_buf());
@@ -369,16 +383,18 @@ fn run_menu_cache_commands(applications_dir: &Path) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    let _ = std::process::Command::new("kbuildsycoca6")
+    let kbuild6 = std::process::Command::new("kbuildsycoca6")
         .arg("--noincremental")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    let _ = std::process::Command::new("kbuildsycoca5")
-        .arg("--noincremental")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    if matches!(kbuild6, Err(ref e) if e.kind() == std::io::ErrorKind::NotFound) {
+        let _ = std::process::Command::new("kbuildsycoca5")
+            .arg("--noincremental")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 /// `gio set` is quick but still spawns a process; never do it inline.

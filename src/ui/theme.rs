@@ -1108,19 +1108,13 @@ pub fn version_pill_bounded(
 ) {
     let max_width = max_width.max(38.0);
     let max_text_w = (max_width - 14.0).max(24.0);
-    let full_galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), fonts::mono(10.5), fg);
-    let (galley, truncated) = if full_galley.size().x <= max_text_w {
-        (full_galley, false)
-    } else {
-        let mut job = egui::text::LayoutJob::single_section(
-            text.to_owned(),
-            egui::TextFormat::simple(fonts::mono(10.5), fg),
-        );
-        job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
-        (ui.painter().layout_job(job), true)
-    };
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat::simple(fonts::mono(10.5), fg),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+    let galley = ui.painter().layout_job(job);
+    let truncated = galley.elided;
     let desired = vec2((galley.size().x + 14.0).min(max_width), 22.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     ui.painter()

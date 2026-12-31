@@ -1,14 +1,28 @@
-//! Animated "blurry flare" canvas background: a coarse vertex-colored mesh whose
-//! colors mix drifting Gaussian blobs into the theme background. Stateless —
-//! everything is a pure function of `ctx.input(|i| i.time)`.
+//! Animated "blurry flare" canvas background: updates vertex colors in place
+//! on a cached coarse mesh (24×14 full / 14×8 preview), avoiding both per-frame
+//! index rebuilds and OpenGL `glTexImage2D` texture uploads while keeping smooth
+//! GPU-interpolated Gaussian flares at 60 FPS.
 
 use eframe::egui::{self, pos2, Color32, Rect};
+use std::cell::RefCell;
 use std::f32::consts::PI;
 
-const FULL_COLS: usize = 36;
-const FULL_ROWS: usize = 20;
-const PREVIEW_COLS: usize = 16;
+const FULL_COLS: usize = 24;
+const FULL_ROWS: usize = 14;
+const PREVIEW_COLS: usize = 14;
 const PREVIEW_ROWS: usize = 8;
+
+struct CachedMesh {
+    rect: Rect,
+    cols: usize,
+    rows: usize,
+    mesh: egui::Mesh,
+}
+
+thread_local! {
+    static FULL_MESH: RefCell<Option<CachedMesh>> = const { RefCell::new(None) };
+    static PREVIEW_MESH: RefCell<Option<CachedMesh>> = const { RefCell::new(None) };
+}
 
 #[derive(Clone, Copy)]
 struct FlareBlob {
@@ -21,7 +35,18 @@ struct FlareBlob {
     core_color: [f32; 3],
 }
 
-/// Paints the animated background over `rect` and requests the next frame.
+/// Paints the animated background over `rect` and requests the next frame at 60 FPS.
+const FRAME_60FPS: std::time::Duration = std::time::Duration::from_millis(16);
+
+fn should_animate(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let vp = i.viewport();
+        let focused = vp.focused.unwrap_or(true);
+        let minimized = vp.minimized.unwrap_or(false);
+        focused && !minimized
+    })
+}
+
 pub fn paint_animated_background(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -30,11 +55,13 @@ pub fn paint_animated_background(
     tint: Color32,
     dark_mode: bool,
 ) {
-    ctx.request_repaint();
+    if should_animate(ctx) {
+        ctx.request_repaint_after(FRAME_60FPS);
+    }
     let t = ctx.input(|i| i.time) as f32;
     let peak = if dark_mode { 0.56 } else { 0.46 };
-    paint_mesh(
-        painter, rect, base, tint, dark_mode, t, FULL_COLS, FULL_ROWS, peak,
+    paint_cached_mesh(
+        painter, rect, base, tint, dark_mode, t, FULL_COLS, FULL_ROWS, peak, &FULL_MESH,
     );
 }
 
@@ -47,10 +74,12 @@ pub fn paint_animated_preview(
     tint: Color32,
     dark_mode: bool,
 ) {
-    ctx.request_repaint();
+    if should_animate(ctx) {
+        ctx.request_repaint_after(FRAME_60FPS);
+    }
     let t = ctx.input(|i| i.time) as f32;
     let peak = if dark_mode { 0.68 } else { 0.58 };
-    paint_mesh(
+    paint_cached_mesh(
         painter,
         rect,
         base,
@@ -60,11 +89,12 @@ pub fn paint_animated_preview(
         PREVIEW_COLS,
         PREVIEW_ROWS,
         peak,
+        &PREVIEW_MESH,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_mesh(
+fn paint_cached_mesh(
     painter: &egui::Painter,
     rect: Rect,
     base: Color32,
@@ -74,6 +104,7 @@ fn paint_mesh(
     cols: usize,
     rows: usize,
     peak_mix: f32,
+    slot: &'static std::thread::LocalKey<RefCell<Option<CachedMesh>>>,
 ) {
     if rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
@@ -83,33 +114,71 @@ fn paint_mesh(
     let base_f = to_rgb_f32(base);
 
     let (vx, vy) = (cols + 1, rows + 1);
-    let mut mesh = egui::Mesh::default();
-    mesh.vertices.reserve(vx * vy);
-    mesh.indices.reserve(cols * rows * 6);
-    for row in 0..vy {
-        let v = row as f32 / rows as f32;
-        for col in 0..vx {
-            let u = col as f32 / cols as f32;
-            mesh.colored_vertex(
-                pos2(
-                    rect.left() + u * rect.width(),
-                    rect.top() + v * rect.height(),
-                ),
-                sample_field(u, v, base_f, &flares, dark_mode, peak_mix),
-            );
+    let inv_cols = 1.0 / cols as f32;
+    let inv_rows = 1.0 / rows as f32;
+
+    let mesh = slot.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let needs_rebuild = match borrow.as_ref() {
+            Some(c) => c.rect != rect || c.cols != cols || c.rows != rows,
+            None => true,
+        };
+        if needs_rebuild {
+            let mut m = egui::Mesh::default();
+            m.vertices.reserve(vx * vy);
+            m.indices.reserve(cols * rows * 6);
+            for row in 0..vy {
+                let v = row as f32 * inv_rows;
+                for col in 0..vx {
+                    let u = col as f32 * inv_cols;
+                    m.colored_vertex(
+                        pos2(
+                            rect.left() + u * rect.width(),
+                            rect.top() + v * rect.height(),
+                        ),
+                        Color32::TRANSPARENT,
+                    );
+                }
+            }
+            for row in 0..rows {
+                for col in 0..cols {
+                    let tl = (row * vx + col) as u32;
+                    let tr = tl + 1;
+                    let bl = ((row + 1) * vx + col) as u32;
+                    let br = bl + 1;
+                    m.add_triangle(tl, tr, br);
+                    m.add_triangle(tl, br, bl);
+                }
+            }
+            *borrow = Some(CachedMesh {
+                rect,
+                cols,
+                rows,
+                mesh: m,
+            });
         }
-    }
-    for row in 0..rows {
-        for col in 0..cols {
-            let tl = (row * vx + col) as u32;
-            let tr = tl + 1;
-            let bl = ((row + 1) * vx + col) as u32;
-            let br = bl + 1;
-            mesh.add_triangle(tl, tr, br);
-            mesh.add_triangle(tl, br, bl);
+        let cached = borrow.as_mut();
+        if let Some(c) = cached {
+            let mut idx = 0;
+            for row in 0..vy {
+                let v = row as f32 * inv_rows;
+                for col in 0..vx {
+                    let u = col as f32 * inv_cols;
+                    if let Some(vert) = c.mesh.vertices.get_mut(idx) {
+                        vert.color = sample_field(u, v, base_f, &flares, dark_mode, peak_mix);
+                    }
+                    idx += 1;
+                }
+            }
+            Some(c.mesh.clone())
+        } else {
+            None
         }
+    });
+
+    if let Some(mesh) = mesh {
+        painter.add(egui::Shape::mesh(mesh));
     }
-    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn evaluate_flares(t: f32, color: [f32; 3], core: [f32; 3]) -> [FlareBlob; 4] {

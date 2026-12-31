@@ -61,11 +61,19 @@ const MONO_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
 ];
 
-fn load_first(candidates: &[&str]) -> Option<Arc<FontData>> {
-    for path in candidates {
+fn load_first(
+    candidates: &[&'static str],
+    loaded: &mut std::collections::HashMap<&'static str, Arc<FontData>>,
+) -> Option<Arc<FontData>> {
+    for &path in candidates {
+        if let Some(existing) = loaded.get(path) {
+            return Some(Arc::clone(existing));
+        }
         if Path::new(path).is_file() {
             if let Ok(bytes) = std::fs::read(path) {
-                return Some(Arc::new(FontData::from_owned(bytes)));
+                let data = Arc::new(FontData::from_owned(bytes));
+                loaded.insert(path, Arc::clone(&data));
+                return Some(data);
             }
         }
     }
@@ -76,14 +84,21 @@ fn load_first(candidates: &[&str]) -> Option<Arc<FontData>> {
 /// into `ctx`, keeping `egui`'s bundled fonts as fallbacks for symbols/glyphs.
 pub fn install(ctx: &egui::Context) {
     let mut defs = FontDefinitions::default();
+    let mut loaded = std::collections::HashMap::new();
 
-    let regular = load_first(REGULAR_CANDIDATES);
-    let medium = load_first(MEDIUM_CANDIDATES);
-    let bold = load_first(BOLD_CANDIDATES);
-    let mono = load_first(MONO_CANDIDATES);
+    let regular = load_first(REGULAR_CANDIDATES, &mut loaded);
+    let medium = load_first(MEDIUM_CANDIDATES, &mut loaded);
+    let bold = load_first(BOLD_CANDIDATES, &mut loaded);
+    let mono = load_first(MONO_CANDIDATES, &mut loaded);
 
     if let Some(data) = regular {
         defs.font_data.insert("sys_regular".to_owned(), data);
+        // Drop egui's bundled Ubuntu-Light from every family when a system sans
+        // font loaded cleanly (keeps emoji/symbol fallback fonts intact).
+        defs.font_data.remove("Ubuntu-Light");
+        for list in defs.families.values_mut() {
+            list.retain(|name| name != "Ubuntu-Light");
+        }
         if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
             list.insert(0, "sys_regular".to_owned());
         }
@@ -113,6 +128,10 @@ pub fn install(ctx: &egui::Context) {
 
     if let Some(data) = mono {
         defs.font_data.insert("sys_mono".to_owned(), data);
+        defs.font_data.remove("Hack");
+        for list in defs.families.values_mut() {
+            list.retain(|name| name != "Hack");
+        }
         if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
             list.insert(0, "sys_mono".to_owned());
         }

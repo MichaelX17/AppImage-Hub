@@ -1,13 +1,252 @@
 use anyhow::{Context, Result};
-use octocrab::Octocrab;
-use std::sync::Once;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
 
 static CRYPTO_INIT: Once = Once::new();
+
+const GITHUB_API_BASE: &str = "https://api.github.com";
+const MAX_API_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ETAG_CACHE_ENTRIES: usize = 256;
 
 pub fn ensure_crypto_provider() {
     CRYPTO_INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+#[derive(Clone)]
+struct CachedApiResponse {
+    etag: String,
+    body: Arc<[u8]>,
+}
+
+/// Lightweight GitHub REST API client built directly on `reqwest` + `serde_json`
+/// with bounded `ETag` / `If-None-Match` conditional caching (`304 Not Modified`
+/// responses do not count against GitHub's hourly rate limit).
+#[derive(Clone)]
+pub struct GithubClient {
+    http: reqwest::Client,
+    token: Option<Arc<str>>,
+    api_base: Arc<str>,
+    etag_cache: Arc<Mutex<HashMap<String, CachedApiResponse>>>,
+}
+
+impl GithubClient {
+    pub fn new(
+        token: Option<&str>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self> {
+        Self::with_base_url(GITHUB_API_BASE, token, connect_timeout, request_timeout)
+    }
+
+    pub(crate) fn with_base_url(
+        api_base: &str,
+        token: Option<&str>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent("appimage-hub")
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .context("failed to build GitHub HTTP client")?;
+        let token = token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(Arc::<str>::from);
+        Ok(Self {
+            http,
+            token,
+            api_base: Arc::from(api_base.trim_end_matches('/')),
+            etag_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let url = format!("{}{}", self.api_base, path);
+        let cached = self
+            .etag_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&url).cloned());
+
+        let mut req = self
+            .http
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(ref token) = self.token {
+            req = req.bearer_auth(token);
+        }
+        if let Some(ref entry) = cached {
+            req = req.header(reqwest::header::IF_NONE_MATCH, &entry.etag);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("GitHub API request failed: {path}"))?;
+        let status = resp.status();
+
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some(entry) = cached {
+                return serde_json::from_slice(&entry.body)
+                    .with_context(|| format!("failed to parse cached GitHub response for {path}"));
+            }
+        }
+
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_API_RESPONSE_BYTES as u64)
+        {
+            anyhow::bail!("GitHub API response exceeded size limit for {path}");
+        }
+
+        use futures_util::StreamExt as _;
+        let mut stream = resp.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.with_context(|| format!("failed reading GitHub API body for {path}"))?;
+            if body.len().saturating_add(chunk.len()) > MAX_API_RESPONSE_BYTES {
+                anyhow::bail!("GitHub API response exceeded size limit for {path}");
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        if !status.is_success() {
+            let api_msg = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("message")
+                        .and_then(|m| m.as_str())
+                        .map(str::to_string)
+                });
+            match api_msg {
+                Some(msg) => anyhow::bail!("GitHub API returned {status}: {msg}"),
+                None => anyhow::bail!("GitHub API returned {status} for {path}"),
+            }
+        }
+
+        let parsed = serde_json::from_slice::<T>(&body)
+            .with_context(|| format!("failed to parse GitHub API JSON for {path}"))?;
+
+        if let Some(etag) = etag {
+            if let Ok(mut cache) = self.etag_cache.lock() {
+                if cache.len() >= MAX_ETAG_CACHE_ENTRIES && !cache.contains_key(&url) {
+                    cache.clear();
+                }
+                cache.insert(
+                    url,
+                    CachedApiResponse {
+                        etag,
+                        body: Arc::from(body),
+                    },
+                );
+            }
+        }
+
+        Ok(parsed)
+    }
+
+    pub async fn latest_release(&self, owner: &str, repo: &str) -> Result<GithubRelease> {
+        let path = format!(
+            "/repos/{}/{}/releases/latest",
+            encode_path_segment(owner),
+            encode_path_segment(repo)
+        );
+        self.get_json(&path).await
+    }
+
+    pub async fn release_by_tag(
+        &self,
+        owner: &str,
+        repo: &str,
+        tag: &str,
+    ) -> Result<GithubRelease> {
+        let path = format!(
+            "/repos/{}/{}/releases/tags/{}",
+            encode_path_segment(owner),
+            encode_path_segment(repo),
+            encode_path_segment(tag)
+        );
+        self.get_json(&path).await
+    }
+
+    pub async fn release_asset(
+        &self,
+        owner: &str,
+        repo: &str,
+        asset_id: u64,
+    ) -> Result<GithubReleaseAsset> {
+        let path = format!(
+            "/repos/{}/{}/releases/assets/{asset_id}",
+            encode_path_segment(owner),
+            encode_path_segment(repo)
+        );
+        self.get_json(&path).await
+    }
+
+    pub async fn commit_sha(&self, owner: &str, repo: &str, git_ref: &str) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct CommitResponse {
+            sha: String,
+        }
+        let path = format!(
+            "/repos/{}/{}/commits/{}",
+            encode_path_segment(owner),
+            encode_path_segment(repo),
+            encode_path_segment(git_ref)
+        );
+        let commit: CommitResponse = self.get_json(&path).await?;
+        Ok(commit.sha)
+    }
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct GithubRelease {
+    pub tag_name: String,
+    #[serde(default)]
+    pub target_commitish: String,
+    #[serde(default)]
+    pub assets: Vec<GithubReleaseAsset>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct GithubReleaseAsset {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub digest: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -229,24 +468,28 @@ fn build_zip_probe_client() -> Option<reqwest::Client> {
 /// Probes up to 8 candidate `.zip` release assets concurrently via HTTP Range
 /// requests and returns only those whose ZIP Central Directory contains a valid
 /// `.AppImage` entry.
-async fn filter_verified_zip_assets(
-    candidates: Vec<&octocrab::models::repos::Asset>,
-) -> Vec<&octocrab::models::repos::Asset> {
+async fn filter_verified_zip_assets<'a>(
+    candidates: Vec<&'a GithubReleaseAsset>,
+    shared_http: Option<&reqwest::Client>,
+) -> Vec<&'a GithubReleaseAsset> {
     if candidates.is_empty() {
         return Vec::new();
     }
-    let Some(http) = build_zip_probe_client() else {
-        return Vec::new();
+    let http = match shared_http {
+        Some(client) => client.clone(),
+        None => match build_zip_probe_client() {
+            Some(client) => client,
+            None => return Vec::new(),
+        },
     };
     let futures = candidates.into_iter().take(8).map(|asset| {
         let http = http.clone();
         async move {
-            if asset.browser_download_url.scheme() != "https" {
+            if !asset.browser_download_url.starts_with("https://") {
                 return None;
             }
-            let url = asset.browser_download_url.to_string();
-            let size = asset.size.max(0) as u64;
-            if crate::zip_appimage::remote_zip_contains_appimage(&http, &url, size).await {
+            let url = asset.browser_download_url.as_str();
+            if crate::zip_appimage::remote_zip_contains_appimage(&http, url, asset.size).await {
                 Some(asset)
             } else {
                 None
@@ -261,14 +504,20 @@ async fn filter_verified_zip_assets(
 }
 
 pub async fn fetch_available_appimages(
-    client: &Octocrab,
+    client: &GithubClient,
+    repo: &str,
+) -> Result<Vec<GithubAssetInfo>> {
+    fetch_available_appimages_with_http(client, None, repo).await
+}
+
+pub async fn fetch_available_appimages_with_http(
+    client: &GithubClient,
+    http: Option<&reqwest::Client>,
     repo: &str,
 ) -> Result<Vec<GithubAssetInfo>> {
     let (owner, name) = normalize_repo(repo)?;
     let release = client
-        .repos(&owner, &name)
-        .releases()
-        .get_latest()
+        .latest_release(&owner, &name)
         .await
         .with_context(|| format!("failed to fetch latest release for {owner}/{name}"))?;
 
@@ -289,15 +538,15 @@ pub async fn fetch_available_appimages(
         .collect();
     zip_candidates.sort_by_key(|a| std::cmp::Reverse(score_asset(&a.name, arch)));
 
-    let verified_zips = filter_verified_zip_assets(zip_candidates).await;
+    let verified_zips = filter_verified_zip_assets(zip_candidates, http).await;
 
     let mut assets: Vec<GithubAssetInfo> = direct_assets
         .into_iter()
         .chain(verified_zips)
         .map(|a| GithubAssetInfo {
             name: a.name.clone(),
-            size: a.size.max(0) as u64,
-            download_url: a.browser_download_url.to_string(),
+            size: a.size,
+            download_url: a.browser_download_url.clone(),
         })
         .collect();
 
@@ -307,7 +556,7 @@ pub async fn fetch_available_appimages(
 }
 
 #[cfg(test)]
-pub async fn fetch_latest_release(client: &Octocrab, repo: &str) -> Result<ReleaseInfo> {
+pub async fn fetch_latest_release(client: &GithubClient, repo: &str) -> Result<ReleaseInfo> {
     fetch_latest_release_with_selector(client, repo, None).await
 }
 
@@ -317,7 +566,7 @@ fn looks_like_commit_hash(value: &str) -> bool {
 }
 
 async fn resolve_release_commit(
-    client: &Octocrab,
+    client: &GithubClient,
     owner: &str,
     repo: &str,
     tag: &str,
@@ -330,38 +579,43 @@ async fn resolve_release_commit(
 
     // Resolve the release tag to its commit. This is the authoritative path
     // for static tags such as "latest".
-    if let Ok(commit) = client.commits(owner, repo).get(tag).await {
-        return Ok(commit.sha);
+    if let Ok(sha) = client.commit_sha(owner, repo, tag).await {
+        return Ok(sha);
     }
 
     // Fall back to target_commitish (usually a branch name) if the tag cannot
     // be resolved directly.
     let target = target_commitish.trim();
     if !target.is_empty() {
-        let commit = client
-            .commits(owner, repo)
-            .get(target)
+        return client
+            .commit_sha(owner, repo, target)
             .await
             .with_context(|| {
                 format!("failed to resolve release commit for {owner}/{repo} at {target}")
-            })?;
-        return Ok(commit.sha);
+            });
     }
 
     anyhow::bail!("release {tag} has no resolvable commit hash")
 }
 
 pub async fn fetch_latest_release_with_selector(
-    client: &Octocrab,
+    client: &GithubClient,
+    repo: &str,
+    manual_asset: Option<&str>,
+) -> Result<ReleaseInfo> {
+    fetch_latest_release_with_selector_and_http(client, None, repo, manual_asset).await
+}
+
+pub async fn fetch_latest_release_with_selector_and_http(
+    client: &GithubClient,
+    http: Option<&reqwest::Client>,
     repo: &str,
     manual_asset: Option<&str>,
 ) -> Result<ReleaseInfo> {
     let (owner, name) = normalize_repo(repo)?;
 
     let release = client
-        .repos(&owner, &name)
-        .releases()
-        .get_latest()
+        .latest_release(&owner, &name)
         .await
         .with_context(|| format!("failed to fetch latest release for {owner}/{name}"))?;
 
@@ -381,9 +635,9 @@ pub async fn fetch_latest_release_with_selector(
     zip_candidates.sort_by_key(|a| std::cmp::Reverse(score_asset(&a.name, arch)));
 
     fn find_matching_asset<'a>(
-        assets: &[&'a octocrab::models::repos::Asset],
+        assets: &[&'a GithubReleaseAsset],
         pref: &str,
-    ) -> Option<&'a octocrab::models::repos::Asset> {
+    ) -> Option<&'a GithubReleaseAsset> {
         let pref_trimmed = pref.trim();
         assets
             .iter()
@@ -408,7 +662,7 @@ pub async fn fetch_latest_release_with_selector(
         if let Some(found) = find_matching_asset(&direct_assets, pref) {
             Some(found)
         } else if let Some(zip_match) = find_matching_asset(&zip_candidates, pref) {
-            let verified = filter_verified_zip_assets(vec![zip_match]).await;
+            let verified = filter_verified_zip_assets(vec![zip_match], http).await;
             if let Some(found) = verified.into_iter().next() {
                 Some(found)
             } else {
@@ -432,14 +686,10 @@ pub async fn fetch_latest_release_with_selector(
                 .iter()
                 .copied()
                 .max_by_key(|a| score_asset(&a.name, arch));
-            let has_good_direct = best_direct
-                .map(|a| score_asset(&a.name, arch) >= 50)
-                .unwrap_or(false);
-
-            if has_good_direct {
-                best_direct.unwrap()
+            if let Some(best) = best_direct.filter(|a| score_asset(&a.name, arch) >= 50) {
+                best
             } else {
-                let verified_zips = filter_verified_zip_assets(zip_candidates).await;
+                let verified_zips = filter_verified_zip_assets(zip_candidates, http).await;
                 direct_assets
                     .into_iter()
                     .chain(verified_zips)
@@ -454,7 +704,7 @@ pub async fn fetch_latest_release_with_selector(
         }
     };
 
-    if asset.browser_download_url.scheme() != "https" {
+    if !asset.browser_download_url.starts_with("https://") {
         anyhow::bail!(
             "refusing to download from a non-HTTPS URL: {}",
             asset.browser_download_url
@@ -466,9 +716,9 @@ pub async fn fetch_latest_release_with_selector(
         .iter()
         .find(|candidate| {
             is_checksum_for_asset(&candidate.name, &asset.name)
-                && candidate.browser_download_url.scheme() == "https"
+                && candidate.browser_download_url.starts_with("https://")
         })
-        .map(|candidate| candidate.browser_download_url.to_string());
+        .map(|candidate| candidate.browser_download_url.clone());
 
     let commit_hash = resolve_release_commit(
         client,
@@ -481,9 +731,9 @@ pub async fn fetch_latest_release_with_selector(
 
     Ok(ReleaseInfo {
         tag: release.tag_name.clone(),
-        download_url: asset.browser_download_url.to_string(),
+        download_url: asset.browser_download_url.clone(),
         commit_hash,
-        asset_size: asset.size.max(0) as u64,
+        asset_size: asset.size,
         checksum_url,
     })
 }
@@ -615,10 +865,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn github_client_reuses_etag_on_304_not_modified() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            for request_num in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if request_num == 0 {
+                    let body = r#"{"tag_name":"v1.2.3","target_commitish":"abc1234","assets":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v123\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    assert!(
+                        req.to_ascii_lowercase().contains("if-none-match: \"v123\""),
+                        "expected If-None-Match header, got: {req}"
+                    );
+                    let resp =
+                        "HTTP/1.1 304 Not Modified\r\nETag: \"v123\"\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let client = GithubClient::with_base_url(
+            &format!("http://{addr}"),
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )?;
+        let first = client.latest_release("owner", "repo").await?;
+        let second = client.latest_release("owner", "repo").await?;
+        assert_eq!(first.tag_name, "v1.2.3");
+        assert_eq!(second.tag_name, "v1.2.3");
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires GitHub network access"]
     async fn fetch_latest_release_real_repo() -> Result<()> {
         ensure_crypto_provider();
-        let client = Octocrab::builder().build()?;
+        let client = GithubClient::new(None, Duration::from_secs(15), Duration::from_secs(30))?;
         let info = fetch_latest_release(&client, "obsidianmd/obsidian-releases").await?;
         assert!(!info.tag.is_empty(), "tag should not be empty");
         assert!(

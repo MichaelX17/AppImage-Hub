@@ -213,6 +213,7 @@ impl ManagerApp {
                 ));
             }
         }
+        self.forget_icon_for_app(app_id);
         self.update_available.remove(app_id);
         self.latest_versions.remove(app_id);
         self.file_issues.remove(app_id);
@@ -312,9 +313,8 @@ impl ManagerApp {
                 }
             }
             if mime_types.is_none() || exec_arg.is_none() {
-                if let Ok(meta) = crate::appimage::extract_metadata_with_policy(
+                if let Ok(meta) = crate::appimage::extract_metadata_without_icon(
                     &entry.local_path,
-                    None,
                     crate::appimage::ExtractionPolicy::NeverExecute,
                 ) {
                     if mime_types.is_none() {
@@ -363,6 +363,7 @@ impl ManagerApp {
             available_assets: Vec::new(),
             is_fetching_assets: false,
             fetch_assets_error: None,
+            ..Default::default()
         };
         self.status = None;
         self.is_form_open = true;
@@ -449,17 +450,23 @@ impl ManagerApp {
         self.is_form_open = false;
         self.close_settings_state();
         self.side_panel_form.clear();
+        let desktop_path = xdg::desktop_dir()
+            .ok()
+            .map(|dir| desktop_entry::desktop_shortcut_path(app, &dir));
+        let desktop_exists = desktop_path.as_ref().is_some_and(|p| p.exists());
+        let menu_path = xdg::applications_dir()
+            .ok()
+            .map(|dir| desktop_entry::menu_entry_path(app, &dir));
+        let menu_exists = menu_path.as_ref().is_some_and(|p| p.exists());
         self.add_to = Some(AddToState {
             app_id: app.id.clone(),
             app_name: app.display_name.clone(),
             desktop: app.desktop_shortcut,
             menu: app.menu_entry,
-            desktop_path: xdg::desktop_dir()
-                .ok()
-                .map(|dir| desktop_entry::desktop_shortcut_path(app, &dir)),
-            menu_path: xdg::applications_dir()
-                .ok()
-                .map(|dir| desktop_entry::menu_entry_path(app, &dir)),
+            desktop_path,
+            desktop_exists,
+            menu_path,
+            menu_exists,
         });
         self.status = None;
         self.show_side_panel = true;
@@ -472,6 +479,7 @@ impl ManagerApp {
     fn close_settings_state(&mut self) {
         use zeroize::Zeroize as _;
         self.settings_form.github_token.zeroize();
+        self.settings_form.initial_github_token.zeroize();
         self.settings_form.show_token = false;
         self.show_settings = false;
     }
@@ -541,6 +549,7 @@ impl ManagerApp {
             hub_start_menu_category: hub_category,
             hub_desktop_shortcut: hub_desktop,
             github_token: String::new(),
+            initial_github_token: String::new(),
             show_token: false,
         };
         self.is_form_open = false;
@@ -622,19 +631,28 @@ impl ManagerApp {
 
         let token = zeroize::Zeroizing::new(self.settings_form.github_token.trim().to_string());
         // Only write the token if the async token fetch already completed (or user typed a token)
-        // so clicking Save quickly never accidentally wipes an unloaded token.
+        // AND the value actually changed — avoids a 64 MiB Argon2id / D-Bus stall on unrelated saves.
         let token_loaded = self.settings_token_rx.is_none() || !token.is_empty();
-        if token_loaded {
-            if let Err(e) = crate::secrets::save_github_token(&token) {
-                self.status = Some(format!("failed to save GitHub token: {e:#}"));
-                return;
-            }
+        let token_changed = token.as_str() != self.settings_form.initial_github_token.trim();
+        if token_loaded && token_changed {
             self.has_github_token = token_is_present(Some(&token));
             self.send_cmd(BackendCommand::SetGithubToken(if token.is_empty() {
                 None
             } else {
                 Some(token.to_string())
             }));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake_ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("save-token".into())
+                .spawn(move || {
+                    let res =
+                        crate::secrets::save_github_token(&token).map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(res);
+                    wake_ctx.request_repaint();
+                })
+                .ok();
+            self.settings_token_save_rx = Some(rx);
         }
         self.close_settings(ctx);
         self.status = Some(format!(
@@ -1202,9 +1220,8 @@ pub(crate) fn repair_startup_wm_classes_in(config: &Arc<Mutex<Config>>) -> Optio
             detected = None;
         }
         if detected.is_none() {
-            if let Ok(meta) = crate::appimage::extract_metadata_with_policy(
+            if let Ok(meta) = crate::appimage::extract_metadata_without_icon(
                 &app.local_path,
-                None,
                 crate::appimage::ExtractionPolicy::NeverExecute,
             ) {
                 detected = meta.startup_wm_class;
@@ -1552,6 +1569,21 @@ impl ManagerApp {
 
         if let Some(app_id) = form.editing_app_id.clone() {
             let mut old_entry: Option<AppEntry> = None;
+            // Resolve the final icon path (which may copy or run `7z`) BEFORE
+            // acquiring `self.config.lock()` so background workers are never stalled.
+            let edit_local_path = self.config.lock().ok().and_then(|cfg| {
+                cfg.applications
+                    .iter()
+                    .find(|a| a.id == app_id)
+                    .map(|a| a.local_path.clone())
+            });
+            let resolved_icon = match edit_local_path.as_ref().and_then(|p| p.parent()) {
+                Some(folder) => edit_local_path
+                    .as_ref()
+                    .and_then(|lp| resolve_final_icon(icon_path, lp, folder)),
+                None => icon_path,
+            };
+
             let mut updated: Option<AppEntry> = None;
             let saved = if let Ok(mut cfg) = self.config.lock() {
                 if let Some(e) = cfg.applications.iter_mut().find(|a| a.id == app_id) {
@@ -1578,11 +1610,7 @@ impl ManagerApp {
                     e.exec_arg = exec_arg.clone();
                     e.args = args;
                     e.asset_preference = asset_preference;
-                    if let Some(folder) = e.local_path.parent() {
-                        e.icon_path = resolve_final_icon(icon_path, &e.local_path, folder);
-                    } else {
-                        e.icon_path = icon_path;
-                    }
+                    e.icon_path = resolved_icon;
                     match form.mode {
                         SidePanelMode::LocalOnly => {
                             e.source = AppSource::LocalOnly;
@@ -1625,6 +1653,12 @@ impl ManagerApp {
                 return;
             }
             if let (Some(old), Some(e)) = (old_entry, updated) {
+                if let Some(old_icon) = old.icon_path.as_deref() {
+                    self.forget_icon_path(old_icon);
+                }
+                if let Some(new_icon) = e.icon_path.as_deref() {
+                    self.forget_icon_path(new_icon);
+                }
                 if let (Ok(d), Ok(a)) = (xdg::desktop_dir(), xdg::applications_dir()) {
                     let _ = desktop_entry::remove_entry(&old, &d, &a);
                 }

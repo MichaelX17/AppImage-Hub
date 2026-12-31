@@ -6,8 +6,8 @@ use super::*;
 pub(super) async fn run_install_from_repo(
     config: Arc<Mutex<Config>>,
     http: reqwest::Client,
-    evt_tx: mpsc::Sender<BackendEvent>,
-    octo: octocrab::Octocrab,
+    evt_tx: EventSender,
+    octo: github::GithubClient,
     op_id: String,
     github_repo: String,
     display_name: String,
@@ -34,8 +34,13 @@ pub(super) async fn run_install_from_repo(
             kind: OpKind::Install,
         })
         .await;
-    match github::fetch_latest_release_with_selector(&octo, &github_repo, asset_name.as_deref())
-        .await
+    match github::fetch_latest_release_with_selector_and_http(
+        &octo,
+        Some(&http),
+        &github_repo,
+        asset_name.as_deref(),
+    )
+    .await
     {
         Ok(info) => {
             if info.asset_size > downloader::MAX_DOWNLOAD_BYTES {
@@ -76,7 +81,7 @@ pub(super) async fn run_install_from_repo(
                     let filename = xdg::managed_appimage_filename(&hint, "app");
                     let target = folder.join(filename);
                     let tmp = downloader::temp_path_for(&target);
-                    let res = downloader::download_to_path_with_progress(
+                    let res = downloader::download_to_path_with_sha256(
                         &http,
                         &info.download_url,
                         &tmp,
@@ -92,12 +97,13 @@ pub(super) async fn run_install_from_repo(
                     )
                     .await;
                     match res {
-                        Ok(()) => {
+                        Ok(downloaded_sha256) => {
                             let finalized = match finalize_transfer(
                                 &http,
                                 info.checksum_url.as_deref(),
                                 &tmp,
                                 &target,
+                                downloaded_sha256,
                             )
                             .await
                             {
@@ -114,72 +120,76 @@ pub(super) async fn run_install_from_repo(
                                 }
                             };
                             let checksum = finalized.checksum;
-                            let (extracted_icon, app_meta) = {
-                                let policy = crate::appimage::ExtractionPolicy::NeverExecute;
-                                let icon = crate::appimage::extract_icon_with_policy(
-                                    &target, &folder, policy,
-                                )
-                                .ok();
-                                let meta = crate::appimage::extract_metadata_with_policy(
-                                    &target, None, policy,
-                                )
-                                .ok();
-                                (icon, meta)
-                            };
                             let installed_fingerprint = finalized.fingerprint;
-                            let entry = AppEntry {
-                                id: install_id.clone(),
-                                display_name: if display_name.trim().is_empty() {
-                                    app_meta
+                            let install_id_bg = install_id.clone();
+                            let config_bg = config.clone();
+                            let desktop_err = tokio::task::spawn_blocking(move || {
+                                // Single extraction pass yields both icon and desktop metadata.
+                                let policy = crate::appimage::ExtractionPolicy::NeverExecute;
+                                let app_meta = crate::appimage::extract_metadata_with_policy(
+                                    &target,
+                                    Some(&folder),
+                                    policy,
+                                )
+                                .ok();
+                                let extracted_icon =
+                                    app_meta.as_ref().and_then(|m| m.icon_path.clone());
+                                let entry = AppEntry {
+                                    id: install_id_bg,
+                                    display_name: if display_name.trim().is_empty() {
+                                        app_meta
+                                            .as_ref()
+                                            .and_then(|m| m.name.clone())
+                                            .unwrap_or_else(|| github_repo.clone())
+                                    } else {
+                                        display_name
+                                    },
+                                    generic_name: app_meta
                                         .as_ref()
-                                        .and_then(|m| m.name.clone())
-                                        .unwrap_or_else(|| github_repo.clone())
-                                } else {
-                                    display_name
-                                },
-                                generic_name: app_meta
-                                    .as_ref()
-                                    .and_then(|m| m.generic_name.clone()),
-                                comment: app_meta.as_ref().and_then(|m| m.comment.clone()),
-                                categories: resolve_categories(
-                                    categories.clone(),
-                                    app_meta.as_ref(),
-                                ),
-                                startup_notify: app_meta
-                                    .as_ref()
-                                    .and_then(|m| m.startup_notify)
-                                    .unwrap_or(true),
-                                startup_wm_class: startup_wm_class.or_else(|| {
-                                    app_meta.as_ref().and_then(|m| m.startup_wm_class.clone())
-                                }),
-                                startup_wm_class_auto: Some(true),
-                                source: AppSource::GithubOnly { github_repo },
-                                local_path: target,
-                                current_version: info.tag,
-                                args,
-                                icon_path: extracted_icon,
-                                asset_preference: asset_name,
-                                added_at: Some(now_unix()),
-                                commit_hash: Some(info.commit_hash),
-                                file_fingerprint: installed_fingerprint,
-                                desktop_shortcut,
-                                menu_entry,
-                                mime_types: mime_types.or_else(|| {
-                                    app_meta.as_ref().and_then(|m| m.mime_types.clone())
-                                }),
-                                exec_arg: exec_arg
-                                    .or_else(|| app_meta.as_ref().and_then(|m| m.exec_arg.clone())),
-                            };
-                            let mut desktop_err: Option<String> = None;
-                            if let Err(e) = apply_app_shortcuts(&entry) {
-                                desktop_err = Some(format!("{e:#}"));
-                            }
-                            // Persist the metadata beside the AppImage.
-                            let _ = appmeta::write_for_entry(&entry);
-                            if let Ok(mut cfg) = config.lock() {
-                                cfg.applications.push(entry.clone());
-                                let _ = cfg.save();
-                            }
+                                        .and_then(|m| m.generic_name.clone()),
+                                    comment: app_meta.as_ref().and_then(|m| m.comment.clone()),
+                                    categories: resolve_categories(categories, app_meta.as_ref()),
+                                    startup_notify: app_meta
+                                        .as_ref()
+                                        .and_then(|m| m.startup_notify)
+                                        .unwrap_or(true),
+                                    startup_wm_class: startup_wm_class.or_else(|| {
+                                        app_meta.as_ref().and_then(|m| m.startup_wm_class.clone())
+                                    }),
+                                    startup_wm_class_auto: Some(true),
+                                    source: AppSource::GithubOnly { github_repo },
+                                    local_path: target,
+                                    current_version: info.tag,
+                                    args,
+                                    icon_path: extracted_icon,
+                                    asset_preference: asset_name,
+                                    added_at: Some(now_unix()),
+                                    commit_hash: Some(info.commit_hash),
+                                    file_fingerprint: installed_fingerprint,
+                                    desktop_shortcut,
+                                    menu_entry,
+                                    mime_types: mime_types.or_else(|| {
+                                        app_meta.as_ref().and_then(|m| m.mime_types.clone())
+                                    }),
+                                    exec_arg: exec_arg.or_else(|| {
+                                        app_meta.as_ref().and_then(|m| m.exec_arg.clone())
+                                    }),
+                                };
+                                let mut desktop_err: Option<String> = None;
+                                if let Err(e) = apply_app_shortcuts(&entry) {
+                                    desktop_err = Some(format!("{e:#}"));
+                                }
+                                // Persist the metadata beside the AppImage.
+                                let _ = appmeta::write_for_entry(&entry);
+                                if let Ok(mut cfg) = config_bg.lock() {
+                                    cfg.applications.push(entry);
+                                    let _ = cfg.save();
+                                }
+                                desktop_err
+                            })
+                            .await
+                            .ok()
+                            .flatten();
                             if let Some(msg) = desktop_err {
                                 let _ = evt_tx
                                     .send(BackendEvent::Error {
@@ -198,8 +208,8 @@ pub(super) async fn run_install_from_repo(
                                 .await;
                         }
                         Err(e) => {
-                            let _ = std::fs::remove_file(&tmp);
-                            let _ = std::fs::remove_dir_all(&folder);
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            let _ = tokio::fs::remove_dir_all(&folder).await;
                             if cancel.load(Ordering::Relaxed) {
                                 let _ =
                                     evt_tx.send(BackendEvent::DownloadCancelled { op_id }).await;

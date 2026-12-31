@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 /// Upper bound for a single download. AppImages are large but not multi-GiB;
@@ -20,6 +20,15 @@ pub const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Bound for fetching a small checksum file.
 const CHECKSUM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum response body accepted for a checksum text file (64 KiB).
+const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
+
+/// Write buffer for async file streaming (reduces tokio::fs spawn_blocking dispatches).
+const DOWNLOAD_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Minimum interval between intermediate download progress callbacks.
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(50);
 
 /// The temporary path used while a download is in flight.
 ///
@@ -62,7 +71,24 @@ pub async fn download_to_path_with_progress<F>(
 where
     F: FnMut(DownloadProgressInfo),
 {
-    download_to_path_with_progress_limited(
+    download_to_path_with_sha256(client, url, dest, cancel, on_progress)
+        .await
+        .map(|_| ())
+}
+
+/// Streams a download to `dest` and returns its lowercase hex SHA-256 digest
+/// computed incrementally on the fly (avoiding a redundant full-file disk read).
+pub(crate) async fn download_to_path_with_sha256<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(DownloadProgressInfo),
+{
+    download_to_path_with_progress_limited_sha256(
         client,
         url,
         dest,
@@ -81,14 +107,31 @@ pub async fn download_to_path(client: &reqwest::Client, url: &str, dest: &Path) 
 
 /// Same as [`download_to_path_with_progress`] with an explicit byte limit.
 /// Exposed for tests; production callers use [`MAX_DOWNLOAD_BYTES`].
+#[cfg(test)]
 pub(crate) async fn download_to_path_with_progress_limited<F>(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
     cancel: Arc<AtomicBool>,
     max_bytes: u64,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<()>
+where
+    F: FnMut(DownloadProgressInfo),
+{
+    download_to_path_with_progress_limited_sha256(client, url, dest, cancel, max_bytes, on_progress)
+        .await
+        .map(|_| ())
+}
+
+async fn download_to_path_with_progress_limited_sha256<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    cancel: Arc<AtomicBool>,
+    max_bytes: u64,
+    mut on_progress: F,
+) -> Result<String>
 where
     F: FnMut(DownloadProgressInfo),
 {
@@ -109,7 +152,7 @@ async fn download_to_path_inner<F>(
     cancel: &AtomicBool,
     max_bytes: u64,
     on_progress: &mut F,
-) -> Result<()>
+) -> Result<String>
 where
     F: FnMut(DownloadProgressInfo),
 {
@@ -145,9 +188,13 @@ where
     }
 
     let file = create_temp_file(dest).await?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
     let mut stream = resp.bytes_stream();
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut header = [0_u8; 4];
+    let mut header_len = 0_usize;
     let mut downloaded: u64 = 0;
+    let mut last_progress = Instant::now();
     on_progress(DownloadProgressInfo {
         downloaded: 0,
         total,
@@ -159,24 +206,34 @@ where
             bail!("download cancelled");
         }
         let chunk = chunk.context("failed while reading download stream")?;
+        if header_len < 4 {
+            let take = (4 - header_len).min(chunk.len());
+            header[header_len..header_len + take].copy_from_slice(&chunk[..take]);
+            header_len += take;
+        }
         downloaded = downloaded
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| anyhow!("download size overflow"))?;
         if downloaded > max_bytes {
             bail!("download is too large: exceeded the {max_bytes} byte limit while streaming");
         }
+        hasher.update(&chunk);
         writer
             .write_all(&chunk)
             .await
             .with_context(|| format!("failed writing {}", dest.display()))?;
-        let fraction = total
-            .map(|t| (downloaded as f32 / t.max(1) as f32).clamp(0.0, 1.0))
-            .unwrap_or(0.0);
-        on_progress(DownloadProgressInfo {
-            downloaded,
-            total,
-            fraction,
-        });
+        let now = Instant::now();
+        if now.duration_since(last_progress) >= PROGRESS_THROTTLE {
+            last_progress = now;
+            let fraction = total
+                .map(|t| (downloaded as f32 / t.max(1) as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            on_progress(DownloadProgressInfo {
+                downloaded,
+                total,
+                fraction,
+            });
+        }
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -189,6 +246,10 @@ where
         }
     }
 
+    if header_len < 4 || (&header != b"\x7fELF" && &header != b"PK\x03\x04") {
+        bail!("downloaded file is not an AppImage (missing ELF header)");
+    }
+
     writer
         .flush()
         .await
@@ -199,14 +260,18 @@ where
         .with_context(|| format!("failed syncing {}", dest.display()))?;
     drop(file);
 
-    ensure_appimage_or_zip_header(dest)?;
-
     on_progress(DownloadProgressInfo {
         downloaded,
         total,
         fraction: 1.0,
     });
-    Ok(())
+    let digest = hasher.finish();
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
 }
 
 /// Opens the temp file without following a planted symlink.
@@ -241,28 +306,31 @@ pub fn ensure_elf_header(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Accepts either a raw ELF AppImage or a `.zip` archive (which is unpacked and
-/// ELF-verified during transfer finalization).
-fn ensure_appimage_or_zip_header(path: &Path) -> Result<()> {
-    if !is_elf_file(path) && !crate::zip_appimage::is_zip_file(path) {
-        bail!("downloaded file is not an AppImage (missing ELF header)");
-    }
-    Ok(())
-}
-
-/// Downloads a checksum file (usually `<asset>.sha256`).
+/// Downloads a checksum file (usually `<asset>.sha256`), bounded to 64 KiB.
 pub async fn fetch_checksum(client: &reqwest::Client, url: &str) -> Result<String> {
-    client
+    let resp = client
         .get(url)
         .timeout(CHECKSUM_TIMEOUT)
         .send()
         .await
         .with_context(|| format!("failed to fetch checksum: {url}"))?
         .error_for_status()
-        .with_context(|| format!("checksum request failed: {url}"))?
-        .text()
-        .await
-        .with_context(|| format!("failed to read checksum: {url}"))
+        .with_context(|| format!("checksum request failed: {url}"))?;
+    if let Some(len) = resp.content_length() {
+        if len > MAX_CHECKSUM_BYTES as u64 {
+            bail!("checksum file too large ({len} bytes): {url}");
+        }
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::with_capacity(256);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("failed to read checksum: {url}"))?;
+        if buf.len().saturating_add(chunk.len()) > MAX_CHECKSUM_BYTES {
+            bail!("checksum file exceeded {MAX_CHECKSUM_BYTES} byte limit: {url}");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).with_context(|| format!("checksum file is not valid UTF-8: {url}"))
 }
 
 /// Extracts the first 64-hex-character token from a checksum file. Accepts
@@ -279,14 +347,19 @@ pub fn parse_sha256(text: &str) -> Option<String> {
         .then(|| digest.to_ascii_lowercase())
 }
 
-/// Compares the file's SHA-256 with `expected` (hex, case-insensitive).
-pub fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
-    let actual = crate::config::sha256_file(path)
-        .ok_or_else(|| anyhow!("failed to hash {}", path.display()))?;
+/// Compares a precomputed SHA-256 hex digest with `expected` (case-insensitive).
+pub fn verify_sha256_digest(actual: &str, expected: &str) -> Result<()> {
     if !actual.eq_ignore_ascii_case(expected) {
         bail!("SHA-256 mismatch: expected {expected}, got {actual}");
     }
     Ok(())
+}
+
+/// Compares the file's SHA-256 with `expected` (hex, case-insensitive).
+pub fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
+    let actual = crate::config::sha256_file(path)
+        .ok_or_else(|| anyhow!("failed to hash {}", path.display()))?;
+    verify_sha256_digest(&actual, expected)
 }
 
 /// Removes abandoned `*.part-*` / legacy `*.new` files under `roots` that are
@@ -677,7 +750,11 @@ mod tests {
     #[ignore = "requires GitHub network access"]
     async fn download_public_appimage_and_replace() -> Result<()> {
         crate::github::ensure_crypto_provider();
-        let octo = octocrab::Octocrab::builder().build()?;
+        let octo = crate::github::GithubClient::new(
+            None,
+            Duration::from_secs(15),
+            Duration::from_secs(30),
+        )?;
         // linuxdeploy ships relatively small AppImages and is stable/public.
         let release = crate::github::fetch_latest_release(&octo, "linuxdeploy/linuxdeploy").await?;
 

@@ -134,6 +134,10 @@ pub struct SidePanelFormState {
     pub mode: SidePanelMode,
     pub local_path: String,
     pub icon_path: String,
+    /// Cached `(trimmed_path, resolved_file_uri)` so icon preview does not run
+    /// `Path::exists()` on every frame while the drawer is open.
+    pub(crate) cached_icon_input: String,
+    pub(crate) cached_icon_uri: Option<String>,
     pub github_url: String,
     /// Display buffer for launch arguments — not the source of truth. The
     /// stored value is the `Vec<String>` in `AppEntry.args`; `args::split_args`
@@ -167,6 +171,8 @@ impl Default for SidePanelFormState {
             mode: SidePanelMode::default(),
             local_path: String::new(),
             icon_path: String::new(),
+            cached_icon_input: String::new(),
+            cached_icon_uri: None,
             github_url: String::new(),
             launch_args: String::new(),
             asset_selection_mode: AssetSelectionMode::default(),
@@ -363,14 +369,16 @@ pub fn render_add_to(ui: &mut egui::Ui, mgr: &mut ManagerApp, _size_class: SizeC
         ui.add_space(theme::SPACE_SM);
 
         let desktop_path = state.desktop_path.clone();
+        let desktop_exists = state.desktop_exists;
         let menu_path = state.menu_path.clone();
+        let menu_exists = state.menu_exists;
 
         if let Some(p) = &desktop_path {
-            shortcut_target(ui, "Desktop shortcut", p);
+            shortcut_target(ui, "Desktop shortcut", p, desktop_exists);
             ui.add_space(6.0);
         }
         if let Some(p) = &menu_path {
-            shortcut_target(ui, "Start menu entry", p);
+            shortcut_target(ui, "Start menu entry", p, menu_exists);
         }
 
         ui.add_space(theme::SPACE_LG);
@@ -411,7 +419,7 @@ pub fn render_add_to(ui: &mut egui::Ui, mgr: &mut ManagerApp, _size_class: SizeC
     }
 }
 
-fn shortcut_target(ui: &mut egui::Ui, label: &str, path: &Path) {
+fn shortcut_target(ui: &mut egui::Ui, label: &str, path: &Path, exists: bool) {
     egui::Frame::new()
         .fill(theme::surface_raised())
         .stroke(Stroke::new(1.0_f32, theme::border()))
@@ -422,7 +430,7 @@ fn shortcut_target(ui: &mut egui::Ui, label: &str, path: &Path) {
             ui.horizontal(|ui| {
                 ui.label(theme::field_label(label));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if path.exists() {
+                    if exists {
                         ui.label(
                             RichText::new("exists")
                                 .size(10.0)
@@ -736,18 +744,25 @@ fn render_form_fields(ui: &mut egui::Ui, mgr: &mut ManagerApp) {
 
     ui.label(theme::field_label("Icon (optional)"));
     ui.horizontal(|ui| {
-        let current_icon = mgr.side_panel_form.icon_path.trim().to_string();
-        if !current_icon.is_empty() {
-            let icon_p = std::path::Path::new(&current_icon);
-            if icon_p.exists() {
-                let uri = format!("file://{}", icon_p.display());
-                ui.add(
-                    egui::Image::new(uri)
-                        .fit_to_exact_size(egui::vec2(26.0, 26.0))
-                        .corner_radius(CornerRadius::same(theme::radius_sm())),
-                );
-                ui.add_space(theme::SPACE_XS);
-            }
+        let current_icon = mgr.side_panel_form.icon_path.trim();
+        if current_icon != mgr.side_panel_form.cached_icon_input {
+            mgr.side_panel_form.cached_icon_input = current_icon.to_string();
+            mgr.side_panel_form.cached_icon_uri = if current_icon.is_empty() {
+                None
+            } else {
+                let icon_p = std::path::Path::new(current_icon);
+                icon_p
+                    .exists()
+                    .then(|| format!("file://{}", icon_p.display()))
+            };
+        }
+        if let Some(uri) = mgr.side_panel_form.cached_icon_uri.as_deref() {
+            ui.add(
+                egui::Image::new(uri)
+                    .fit_to_exact_size(egui::vec2(26.0, 26.0))
+                    .corner_radius(CornerRadius::same(theme::radius_sm())),
+            );
+            ui.add_space(theme::SPACE_XS);
         }
 
         let browse_w = 96.0;

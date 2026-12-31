@@ -2,18 +2,16 @@ use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 
 pub fn desktop_dir() -> Result<PathBuf> {
-    if let Ok(output) = std::process::Command::new("xdg-user-dir")
-        .arg("DESKTOP")
-        .output()
-    {
-        if output.status.success() {
-            let p = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Ok(PathBuf::from(p));
-            }
-        }
+    static CACHED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(dir) = CACHED.get() {
+        return Ok(dir.clone());
     }
+    let resolved = resolve_desktop_dir()?;
+    let _ = CACHED.set(resolved.clone());
+    Ok(resolved)
+}
 
+fn resolve_desktop_dir() -> Result<PathBuf> {
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         let cfg = home.join(".config/user-dirs.dirs");
         if let Ok(content) = std::fs::read_to_string(&cfg) {
@@ -31,6 +29,21 @@ pub fn desktop_dir() -> Result<PathBuf> {
                 }
             }
         }
+    }
+
+    if let Ok(output) = std::process::Command::new("xdg-user-dir")
+        .arg("DESKTOP")
+        .output()
+    {
+        if output.status.success() {
+            let p = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Ok(PathBuf::from(p));
+            }
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         return Ok(home.join("Desktop"));
     }
 

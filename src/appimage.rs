@@ -213,6 +213,11 @@ impl ExtractionPolicy {
 const EXTRACTION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound on the number of files considered in an extracted directory.
 const MAX_EXTRACTED_ENTRIES: usize = 64;
+const MAX_ICON_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum edge length (px) for managed raster PNG icons. Covers 2x HiDPI
+/// desktop shortcuts (48-64px) and app cards (40-46px) while keeping decoded
+/// RAM/VRAM per icon at <=64 KB instead of 1-4 MB.
+const MAX_RASTER_ICON_DIM: u32 = 128;
 
 struct TempDirGuard<'a>(&'a Path);
 impl Drop for TempDirGuard<'_> {
@@ -230,6 +235,7 @@ fn run_command_bounded(command: &mut Command, timeout: Duration) -> bool {
         return false;
     };
     let deadline = Instant::now() + timeout;
+    let mut poll_ms = 2_u64;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return true,
@@ -239,7 +245,8 @@ fn run_command_bounded(command: &mut Command, timeout: Duration) -> bool {
                     let _ = child.wait();
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(20);
             }
             Err(_) => {
                 let _ = child.kill();
@@ -278,11 +285,12 @@ fn extract_with_7z(appimage_path: &Path, out_dir: &Path) -> bool {
         out_dir,
         &[".DirIcon", "AppRun", "*.desktop", "*.png", "*.svg"],
     );
-    // The root `.desktop` entry of many AppImages (Tauri, Electron, some
-    // appimagetool builds) is a symlink into `usr/share/applications`. `7z e`
-    // extracts the symlink itself, not its target, so the real desktop file
-    // must be extracted too. It is written last on purpose: the regular file
-    // replaces the dangling symlink and exposes `StartupWMClass`.
+    // Only invoke the second `7z` pass if pass 1 did not already yield a valid
+    // regular `.desktop` file (e.g., when root `.desktop` is a symlink into
+    // `usr/share/applications`).
+    if root && read_first_desktop(out_dir).is_some() {
+        return true;
+    }
     let nested = extract_with_7z_patterns(
         appimage_path,
         out_dir,
@@ -316,6 +324,36 @@ fn squashfs_payload_end(header: &[u8], offset: u64, file_len: u64) -> Option<u64
     valid.then_some(end)
 }
 
+/// Reads the ELF header to compute the end of the section header table, which
+/// is where Type 2 AppImage SquashFS payloads start immediately after the runtime.
+fn elf_section_end_offset(file: &mut fs::File, file_len: u64) -> Option<u64> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut ehdr = [0_u8; 64];
+    file.read_exact(&mut ehdr).ok()?;
+    if &ehdr[..4] != b"\x7fELF" {
+        return None;
+    }
+    let end = match ehdr[4] {
+        // ELF64 little-endian
+        2 if ehdr[5] == 1 => {
+            let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into().ok()?);
+            let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into().ok()?) as u64;
+            let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into().ok()?) as u64;
+            e_shoff.checked_add(e_shentsize.checked_mul(e_shnum)?)?
+        }
+        // ELF32 little-endian
+        1 if ehdr[5] == 1 => {
+            let e_shoff = u32::from_le_bytes(ehdr[32..36].try_into().ok()?) as u64;
+            let e_shentsize = u16::from_le_bytes(ehdr[46..48].try_into().ok()?) as u64;
+            let e_shnum = u16::from_le_bytes(ehdr[48..50].try_into().ok()?) as u64;
+            e_shoff.checked_add(e_shentsize.checked_mul(e_shnum)?)?
+        }
+        _ => return None,
+    };
+    (end >= 64 && end + 96 <= file_len).then_some(end)
+}
+
 /// Finds the outer SquashFS payload inside an AppImage.
 ///
 /// Most AppImages can be read by `7z` directly, but some (notably builds that
@@ -323,25 +361,43 @@ fn squashfs_payload_end(header: &[u8], offset: u64, file_len: u64) -> Option<u64
 /// as a different archive format. Locating the SquashFS superblock lets us
 /// extract the same payload without executing the AppImage.
 fn find_squashfs_offset(path: &Path) -> Option<u64> {
+    use std::io::{Seek, SeekFrom};
+
     let mut file = fs::File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    let mut tail: Vec<u8> = Vec::new();
+
+    // Fast path: check directly at the ELF section-header table end (O(1) seek).
+    if let Some(elf_end) = elf_section_end_offset(&mut file, file_len) {
+        if file.seek(SeekFrom::Start(elf_end)).is_ok() {
+            let mut sb = [0_u8; 96];
+            if file.read_exact(&mut sb).is_ok()
+                && squashfs_payload_end(&sb, elf_end, file_len).is_some()
+            {
+                return Some(elf_end);
+            }
+        }
+    }
+
+    // Fallback scan with a single reused buffer (zero per-chunk allocations).
+    file.seek(SeekFrom::Start(0)).ok()?;
+    const CHUNK_SIZE: usize = 1024 * 1024;
+    const TAIL_LEN: usize = 95;
+    let mut buf = vec![0_u8; TAIL_LEN + CHUNK_SIZE];
+    let mut carry = 0_usize;
     let mut read_total = 0_u64;
     let mut best: Option<(u64, u64)> = None;
 
     loop {
-        let read = file.read(&mut buffer).ok()?;
+        let read = file.read(&mut buf[carry..carry + CHUNK_SIZE]).ok()?;
         if read == 0 {
             break;
         }
-        let mut data = Vec::with_capacity(tail.len() + read);
-        data.extend_from_slice(&tail);
-        data.extend_from_slice(&buffer[..read]);
-        let data_offset = read_total - tail.len() as u64;
+        let valid_len = carry + read;
+        let data = &buf[..valid_len];
+        let data_offset = read_total - carry as u64;
 
-        if data.len() >= 96 {
-            for index in 0..=data.len() - 96 {
+        if valid_len >= 96 {
+            for index in 0..=valid_len - 96 {
                 if &data[index..index + 4] != b"hsqs" {
                     continue;
                 }
@@ -356,9 +412,9 @@ fn find_squashfs_offset(path: &Path) -> Option<u64> {
             }
         }
 
-        let keep = data.len().min(95);
-        tail.clear();
-        tail.extend_from_slice(&data[data.len() - keep..]);
+        let keep = valid_len.min(TAIL_LEN);
+        buf.copy_within(valid_len - keep..valid_len, 0);
+        carry = keep;
         read_total += read as u64;
     }
 
@@ -493,6 +549,12 @@ fn icon_cache_name(appimage_path: &Path, extension: &str) -> String {
     name
 }
 
+enum IconTarget<'a> {
+    None,
+    Dir(&'a Path),
+    Cache,
+}
+
 /// Extracts metadata and an icon from an AppImage.
 ///
 /// Non-executing extraction (`7z`) is always attempted first. The AppImage
@@ -503,10 +565,31 @@ pub fn extract_metadata_with_policy(
     dest_icon_dir: Option<&Path>,
     policy: ExtractionPolicy,
 ) -> Result<AppImageMetadata> {
+    let icon_target = match dest_icon_dir {
+        Some(dir) => IconTarget::Dir(dir),
+        None => IconTarget::Cache,
+    };
+    extract_metadata_inner(appimage_path, icon_target, policy)
+}
+
+/// Extracts metadata only, without writing an icon to disk or the icon cache.
+pub fn extract_metadata_without_icon(
+    appimage_path: &Path,
+    policy: ExtractionPolicy,
+) -> Result<AppImageMetadata> {
+    extract_metadata_inner(appimage_path, IconTarget::None, policy)
+}
+
+fn extract_metadata_inner(
+    appimage_path: &Path,
+    icon_target: IconTarget<'_>,
+    policy: ExtractionPolicy,
+) -> Result<AppImageMetadata> {
     if !appimage_path.exists() {
         anyhow::bail!("AppImage does not exist: {}", appimage_path.display());
     }
 
+    let want_icon = !matches!(icon_target, IconTarget::None);
     let temp_base = std::env::temp_dir().join(format!("aim_extract_{}", uuid::Uuid::new_v4()));
     crate::fsutil::ensure_private_dir(&temp_base)
         .context("failed to create temporary extraction directory")?;
@@ -519,7 +602,9 @@ pub fn extract_metadata_with_policy(
     let seven_dir = temp_base.join("7z_out");
     if fs::create_dir_all(&seven_dir).is_ok() && extract_with_7z(appimage_path, &seven_dir) {
         desktop_meta = read_first_desktop(&seven_dir);
-        icon_data = resolve_icon_from_root(&seven_dir);
+        if want_icon {
+            icon_data = resolve_icon_from_root(&seven_dir);
+        }
     }
 
     // Strategy 1b: some AppImages (e.g. Zen Browser) contain an embedded
@@ -530,13 +615,13 @@ pub fn extract_metadata_with_policy(
         && extract_squashfs_payload(appimage_path, &seven_dir)
     {
         desktop_meta = read_first_desktop(&seven_dir);
-        if icon_data.is_none() {
+        if want_icon && icon_data.is_none() {
             icon_data = resolve_icon_from_root(&seven_dir);
         }
     }
 
     // Strategy 2: execute the payload — only with explicit approval.
-    if policy.executes() && (desktop_meta.is_none() || icon_data.is_none()) {
+    if policy.executes() && (desktop_meta.is_none() || (want_icon && icon_data.is_none())) {
         let _ = crate::permissions::set_executable(appimage_path);
         let squashfs_root = temp_base.join("squashfs-root");
 
@@ -592,14 +677,25 @@ pub fn extract_metadata_with_policy(
         .or_else(|| read_apprun_wm_class(&temp_base.join("squashfs-root")));
 
     let saved_icon_path = if let Some((bytes, extension)) = icon_data {
-        let target_path = if let Some(dest_dir) = dest_icon_dir {
-            fs::create_dir_all(dest_dir)?;
-            dest_dir.join(format!("icon.{extension}"))
+        let bytes = if extension == "png" {
+            downscale_png_if_needed(bytes)
         } else {
-            icon_cache_dir()?.join(icon_cache_name(appimage_path, extension))
+            bytes
         };
-        fs::write(&target_path, bytes)?;
-        Some(target_path)
+        match icon_target {
+            IconTarget::None => None,
+            IconTarget::Dir(dest_dir) => {
+                fs::create_dir_all(dest_dir)?;
+                let target_path = dest_dir.join(format!("icon.{extension}"));
+                fs::write(&target_path, bytes)?;
+                Some(target_path)
+            }
+            IconTarget::Cache => {
+                let target_path = icon_cache_dir()?.join(icon_cache_name(appimage_path, extension));
+                fs::write(&target_path, bytes)?;
+                Some(target_path)
+            }
+        }
     } else {
         None
     };
@@ -661,6 +757,37 @@ pub fn extract_icon_with_policy(
         .context("no icon found or extracted from AppImage")
 }
 
+/// Resizes oversized PNG icons (>128x128) down to fit within 128x128 while
+/// preserving aspect ratio. Returns the original bytes if already small or on
+/// any decode/encode failure.
+fn downscale_png_if_needed(bytes: Vec<u8>) -> Vec<u8> {
+    let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) else {
+        return bytes;
+    };
+    if img.width() <= MAX_RASTER_ICON_DIM && img.height() <= MAX_RASTER_ICON_DIM {
+        return bytes;
+    }
+    let resized = img.resize(
+        MAX_RASTER_ICON_DIM,
+        MAX_RASTER_ICON_DIM,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut out = std::io::Cursor::new(Vec::with_capacity(bytes.len().min(32 * 1024)));
+    if resized.write_to(&mut out, image::ImageFormat::Png).is_ok() {
+        out.into_inner()
+    } else {
+        bytes
+    }
+}
+
+fn read_bounded_icon(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_ICON_FILE_BYTES {
+        return None;
+    }
+    fs::read(path).ok().filter(|b| !b.is_empty())
+}
+
 /// Attempts to read icon bytes and format from a directory containing extracted files.
 fn resolve_icon_from_root(dir: &Path) -> Option<(Vec<u8>, &'static str)> {
     if !dir.exists() {
@@ -669,13 +796,9 @@ fn resolve_icon_from_root(dir: &Path) -> Option<(Vec<u8>, &'static str)> {
 
     // 1. Check .DirIcon
     let dir_icon = dir.join(".DirIcon");
-    if dir_icon.exists() {
-        if let Ok(bytes) = fs::read(&dir_icon) {
-            if !bytes.is_empty() {
-                let ext = detect_image_extension(&bytes);
-                return Some((bytes, ext));
-            }
-        }
+    if let Some(bytes) = read_bounded_icon(&dir_icon) {
+        let ext = detect_image_extension(&bytes);
+        return Some((bytes, ext));
     }
 
     // 2. Check root directory for any .png or .svg
@@ -692,14 +815,17 @@ fn resolve_icon_from_root(dir: &Path) -> Option<(Vec<u8>, &'static str)> {
         }
     }
 
-    // Pick the largest candidate (likely highest resolution)
+    // Pick the largest candidate within the size cap (likely highest resolution)
+    candidates.retain(|p| {
+        fs::metadata(p)
+            .map(|m| m.len() > 0 && m.len() <= MAX_ICON_FILE_BYTES)
+            .unwrap_or(false)
+    });
     candidates.sort_by_key(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0));
     if let Some(best) = candidates.pop() {
-        if let Ok(bytes) = fs::read(&best) {
-            if !bytes.is_empty() {
-                let ext = detect_image_extension(&bytes);
-                return Some((bytes, ext));
-            }
+        if let Some(bytes) = read_bounded_icon(&best) {
+            let ext = detect_image_extension(&bytes);
+            return Some((bytes, ext));
         }
     }
 

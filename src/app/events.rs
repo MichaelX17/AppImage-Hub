@@ -145,6 +145,7 @@ impl ManagerApp {
                 self.ops.remove(&op_id);
                 self.update_available.remove(&app_id);
                 self.latest_versions.insert(app_id.clone(), tag.clone());
+                self.forget_icon_for_app(&app_id);
                 if checksum == ChecksumStatus::Unavailable {
                     self.status = Some(format!(
                         "Updated {} to {tag}, but the release publishes no SHA-256 checksum, \

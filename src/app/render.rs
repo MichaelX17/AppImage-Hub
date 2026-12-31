@@ -33,6 +33,12 @@ impl eframe::App for ManagerApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
+        if !self.pending_forget_images.is_empty() {
+            for uri in self.pending_forget_images.drain(..) {
+                ctx.forget_image(&uri);
+            }
+        }
+
         self.poll_background_startup();
 
         if self.first_run_setup {
@@ -134,13 +140,19 @@ impl eframe::App for ManagerApp {
             self.activity_footer_items = activity_items;
             ctx.request_repaint();
         }
-        if !self.ops.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(200));
+        if !self.ops.is_empty() || self.update_check.is_some() || self.hub_update_progress.is_some()
+        {
+            let active_viewport = ctx.input(|i| {
+                let vp = i.viewport();
+                vp.focused.unwrap_or(true) && !vp.minimized.unwrap_or(false)
+            });
+            let cadence = if active_viewport {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(250)
+            };
+            ctx.request_repaint_after(cadence);
         }
-        if self.update_check.is_some() || self.hub_update_progress.is_some() {
-            ctx.request_repaint();
-        }
-        ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
 
@@ -175,7 +187,7 @@ impl ManagerApp {
         // Brand row + instant Dark/Light switcher
         ui.horizontal(|ui| {
             ui.add(
-                egui::Image::new(egui::include_image!("../../assets/logo.png"))
+                crate::ui::brand_logo_image(ui.ctx())
                     .fit_to_exact_size(vec2(28.0, 28.0))
                     .corner_radius(CornerRadius::same(8)),
             );

@@ -357,10 +357,12 @@ pub struct AddToState {
     pub app_name: String,
     pub desktop: bool,
     pub menu: bool,
-    /// Resolved shortcut targets, computed once when the panel opens so the
-    /// render path does no filesystem or process work.
+    /// Resolved shortcut targets and existence flags, computed once when the
+    /// panel opens so the render path does no filesystem or process work.
     pub desktop_path: Option<PathBuf>,
+    pub desktop_exists: bool,
     pub menu_path: Option<PathBuf>,
+    pub menu_exists: bool,
 }
 
 pub struct ManagerApp {
@@ -421,9 +423,9 @@ pub struct ManagerApp {
     pub(crate) file_issues: HashMap<String, LocalFileIssue>,
     /// Cached app list and sort metadata, rebuilt only on config writes.
     pub(crate) snapshot: AppSnapshotCache,
-    /// Background file scanner channels.
+    /// Background file scanner channel & latest-wins result slot.
     scan_tx: std::sync::mpsc::Sender<Vec<FileScanSpec>>,
-    scan_rx: std::sync::mpsc::Receiver<FileScanBatch>,
+    scan_latest: Arc<Mutex<Option<FileScanBatch>>>,
     scan_seq: u64,
     /// Background startup initialization (keyring/Argon2id token, shortcut sync, temp cleanup).
     pub(crate) startup_init_rx: Option<std::sync::mpsc::Receiver<snapshot::StartupInitOutcome>>,
@@ -432,6 +434,11 @@ pub struct ManagerApp {
     pub(crate) startup_scan_rx: Option<std::sync::mpsc::Receiver<snapshot::StartupScanOutcome>>,
     /// Async token fetch when opening the Settings screen.
     pub(crate) settings_token_rx: Option<std::sync::mpsc::Receiver<String>>,
+    /// Async token save result from Settings Save (avoids blocking UI on Argon2id/D-Bus).
+    pub(crate) settings_token_save_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// Image URIs queued for `ctx.forget_image(...)` on the next frame so deleted
+    /// or replaced icons do not leak RAM/VRAM or display stale textures.
+    pub(crate) pending_forget_images: Vec<String>,
 }
 
 /// Result of reconciling per-AppImage sidecars with `config.toml`.
@@ -476,7 +483,6 @@ impl MetadataSyncReport {
 pub fn setup_custom_style(ctx: &egui::Context) {
     egui_extras::install_image_loaders(ctx);
     crate::ui::fonts::install(ctx);
-    crate::ui::theme::apply(ctx);
 }
 
 impl ManagerApp {
@@ -506,7 +512,7 @@ impl ManagerApp {
             .lock()
             .map(|cfg| cfg.custom_download_dir.is_none() && cfg.applications.is_empty())
             .unwrap_or(true);
-        let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCommand>(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCommand>(256);
         let (evt_tx, evt_rx) = mpsc::channel::<BackendEvent>(256);
 
         // Only read cheap env vars synchronously; OS keyring (D-Bus) + Argon2id
@@ -517,8 +523,14 @@ impl ManagerApp {
             .or_else(|| std::env::var("GH_TOKEN").ok())
             .filter(|token| !token.trim().is_empty());
         let has_github_token = token_is_present(env_token.as_deref());
-        crate::backend::spawn_backend(config.clone(), cmd_rx, evt_tx, env_token);
-        let (scan_tx, scan_rx) = snapshot::spawn_file_scanner();
+        crate::backend::spawn_backend(
+            config.clone(),
+            cmd_rx,
+            evt_tx,
+            env_token,
+            cc.egui_ctx.clone(),
+        );
+        let (scan_tx, scan_latest) = snapshot::spawn_file_scanner(cc.egui_ctx.clone());
 
         let startup_init_rx = Some(snapshot::spawn_startup_init(
             config.clone(),
@@ -576,16 +588,36 @@ impl ManagerApp {
             file_issues: HashMap::new(),
             snapshot: AppSnapshotCache::new(),
             scan_tx,
-            scan_rx,
+            scan_latest,
             scan_seq: 0,
             startup_init_rx,
             startup_init_done: false,
             startup_scan_rx,
             settings_token_rx: None,
+            settings_token_save_rx: None,
+            pending_forget_images: Vec::new(),
         };
         app.refresh_apps_snapshot();
         app.refresh_file_issues();
         app
+    }
+
+    /// Queues an icon path's `file://` URI for eviction from `egui_extras` caches.
+    pub(crate) fn forget_icon_path(&mut self, path: &Path) {
+        self.pending_forget_images
+            .push(format!("file://{}", path.display()));
+    }
+
+    /// Queues the cached icon URI for `app_id` (if any) for texture eviction.
+    pub(crate) fn forget_icon_for_app(&mut self, app_id: &str) {
+        if let Some(uri) = self
+            .snapshot
+            .meta
+            .get(app_id)
+            .and_then(|m| m.icon_uri.as_deref())
+        {
+            self.pending_forget_images.push(uri.to_string());
+        }
     }
 
     /// Sets the status line from any string-like value.
@@ -658,9 +690,14 @@ impl ManagerApp {
         } else {
             format!("Successfully updated {name} to {tag}")
         };
-        let _ = std::process::Command::new("notify-send")
+        if let Ok(mut child) = std::process::Command::new("notify-send")
             .args(["AppImage Manager", &message])
-            .spawn();
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 
     /// Launches an app directly from the UI, independent of the backend queue.

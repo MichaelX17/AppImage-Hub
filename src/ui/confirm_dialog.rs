@@ -19,15 +19,11 @@ fn render_delete(ctx: &egui::Context, mgr: &mut ManagerApp) {
     };
 
     let app_name = mgr
-        .config
-        .lock()
-        .ok()
-        .and_then(|c| {
-            c.applications
-                .iter()
-                .find(|a| a.id == app_id)
-                .map(|a| a.display_name.clone())
-        })
+        .snapshot
+        .apps
+        .iter()
+        .find(|a| a.id == app_id)
+        .map(|a| a.display_name.clone())
         .unwrap_or_else(|| app_id.clone());
 
     let mut request_close = false;

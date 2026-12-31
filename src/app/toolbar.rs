@@ -24,7 +24,7 @@ impl ManagerApp {
         if !has_sidebar {
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::Image::new(egui::include_image!("../../assets/logo.png"))
+                    crate::ui::brand_logo_image(ui.ctx())
                         .fit_to_exact_size(vec2(26.0, 26.0))
                         .corner_radius(CornerRadius::same(7)),
                 );
@@ -335,7 +335,8 @@ impl ManagerApp {
         );
 
         let angle = if checking {
-            ui.ctx().request_repaint();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
             (ui.input(|i| i.time) as f32) * 3.8
         } else {
             0.0
